@@ -24,7 +24,7 @@ func NewDashScope(apiKey, model string, dim int) *DashScope {
 		apiKey: apiKey,
 		model:  model,
 		dim:    dim,
-		cli:    &http.Client{Timeout: 30 * time.Second},
+		cli:    &http.Client{Timeout: 60 * time.Second},
 	}
 }
 

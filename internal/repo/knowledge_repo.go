@@ -85,20 +85,8 @@ func (r *KnowledgeRepo) DeleteBase(ctx context.Context, userID, kbID uint) error
 		if err := tx.Where("kb_id = ?", kbID).Delete(&model.KnowledgeChunk{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("kb_id = ?", kbID).Delete(&model.KnowledgePoint{}).Error; err != nil {
-			return err
-		}
 		return tx.Where("id = ?", kbID).Delete(&model.KnowledgeBase{}).Error
 	})
-}
-
-// ---- 知识点 ----
-
-// ListPoints 返回知识库下知识点（扁平），由 service 组树。
-func (r *KnowledgeRepo) ListPoints(ctx context.Context, kbID uint) ([]model.KnowledgePoint, error) {
-	var kps []model.KnowledgePoint
-	err := r.db.WithContext(ctx).Where("kb_id = ?", kbID).Order("id").Find(&kps).Error
-	return kps, err
 }
 
 // ---- 分块 ----
@@ -111,6 +99,13 @@ func (r *KnowledgeRepo) SaveChunks(ctx context.Context, chunks []model.Knowledge
 	return r.db.WithContext(ctx).Create(&chunks).Error
 }
 
+// UpdateChunkParent 更新 image chunk 的 parent_chunk_id（指向其所在文本 chunk）。
+func (r *KnowledgeRepo) UpdateChunkParent(ctx context.Context, chunkID, parentID uint) error {
+	return r.db.WithContext(ctx).Model(&model.KnowledgeChunk{}).
+		Where("id = ?", chunkID).
+		Update("parent_chunk_id", parentID).Error
+}
+
 // ListFiles 按 file_name 聚合知识库文档。
 func (r *KnowledgeRepo) ListFiles(ctx context.Context, kbID uint) ([]model.KnowledgeFile, error) {
 	var files []model.KnowledgeFile
@@ -121,6 +116,18 @@ func (r *KnowledgeRepo) ListFiles(ctx context.Context, kbID uint) ([]model.Knowl
 		Order("created_at DESC").
 		Scan(&files).Error
 	return files, err
+}
+
+// ListChunksByFile 某知识库下指定文件名的全部分块（按 seq 排序，供查看文档入库内容）。
+func (r *KnowledgeRepo) ListChunksByFile(ctx context.Context, kbID uint, fileName string) ([]model.KnowledgeChunk, error) {
+	var out []model.KnowledgeChunk
+	if err := r.db.WithContext(ctx).
+		Where("kb_id = ? AND file_name = ?", kbID, fileName).
+		Order("seq ASC").
+		Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // DeleteChunksByFile 删除某知识库下指定文件名的全部分块。

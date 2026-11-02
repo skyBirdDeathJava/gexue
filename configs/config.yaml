@@ -12,9 +12,15 @@ llm:
   ark_model: deepseek-v3-2-251201
   deepseek_v4_api_key: ${DEEPSEEK_V4_API_KEY}
   deepseek_v4_base_url: https://api.deepseek.com
-  deepseek_v4_model: deepseek-v4-flash
+  deepseek_v4_model: deepseek-v4-flash-vision-exp
   dashscope_api_key: ${DASHSCOPE_API_KEY}
   dashscope_base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+
+# MinerU 文档解析（精准解析 API，token 模式；token 在 .env 的 MINERU_TOKEN）
+mineru:
+  token: ${MINERU_TOKEN}
+  base_url: https://mineru.net/api/v4
+  model: vlm
 
 embedding:
   provider: dashscope
@@ -58,6 +64,10 @@ oss:
 volcengine:
   visual_ak: ""
   visual_sk: ""
+
+# 入库质检（LLM 逐段对照原文检查漏拆/错误 + PDF 抽样视觉复核；会额外消耗 LLM 调用，可关）
+qa:
+  enabled: true
 
 log:
   level: debug

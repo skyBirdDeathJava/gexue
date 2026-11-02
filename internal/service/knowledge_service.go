@@ -185,6 +185,14 @@ func (s *KnowledgeService) ListFiles(ctx context.Context, userID, kbID uint) ([]
 	return s.repo.ListFiles(ctx, kbID)
 }
 
+// ListChunksByFile 某知识库下指定文档的全部分块（查看文档入库内容）。
+func (s *KnowledgeService) ListChunksByFile(ctx context.Context, userID, kbID uint, fileName string) ([]model.KnowledgeChunk, error) {
+	if _, err := s.repo.GetBase(ctx, userID, kbID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListChunksByFile(ctx, kbID, fileName)
+}
+
 // DeleteFile 删除某文档的全部分块。
 func (s *KnowledgeService) DeleteFile(ctx context.Context, userID, kbID uint, fileName string) error {
 	if _, err := s.repo.GetBase(ctx, userID, kbID); err != nil {

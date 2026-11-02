@@ -20,9 +20,16 @@ func registerKnowledge(r *gin.Engine, deps Deps) {
 	g.GET("/knowledge-bases", h.ListBases)
 	g.GET("/knowledge-bases/:id", h.GetBase)
 	g.GET("/knowledge-bases/:id/files", h.ListFiles)
+	g.GET("/knowledge-bases/:id/chunks", h.ListFileChunks)
 	g.DELETE("/knowledge-bases/:id/files", h.DeleteFile)
 	g.DELETE("/knowledge-bases/:id", h.DeleteBase)
 	g.POST("/knowledge-bases/:id/search", h.SearchInKb)
-	// 文件上传（自动提取+分块+向量化）
+	// 文件上传（异步入库：MinerU 解析 + 大模型拆题，返回 task_id 轮询）
 	g.POST("/knowledge-bases/:id/upload-file", h.UploadFile)
+	// 入库任务进度（前端轮询）
+	g.GET("/knowledge-bases/:id/ingestion-tasks", h.ListIngestionTasks)
+	g.GET("/knowledge-bases/:id/ingestion-tasks/:taskId", h.IngestionTask)
+	// 后台仪表盘：全量入库任务（隐藏入口：前端三击"个学"图标）
+	g.GET("/admin/ingestion-tasks", h.AdminListIngestionTasks)
+	g.GET("/admin/ingestion-tasks/:taskId", h.AdminIngestionTask)
 }

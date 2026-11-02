@@ -95,11 +95,93 @@ func checkPdfToolsAvailability() {
 
 // KnowledgeHandler 知识库：创建 / 列表 / 删除 / 文件上传 / 检索
 type KnowledgeHandler struct {
-	svc *service.KnowledgeService
+	svc    *service.KnowledgeService
+	ingest *service.IngestionService                        // 异步入库流水线（可为 nil：退回同步 CreateChunksFromFile）
+	upload func(objectKey, filePath string) (string, error) // 原始文件传 OSS（供 MinerU 用公网 URL）
 }
 
-func NewKnowledgeHandler(svc *service.KnowledgeService) *KnowledgeHandler {
-	return &KnowledgeHandler{svc: svc}
+func NewKnowledgeHandler(svc *service.KnowledgeService, ingest *service.IngestionService) *KnowledgeHandler {
+	return &KnowledgeHandler{svc: svc, ingest: ingest}
+}
+
+// SetOSSUpload 注入原始文件传 OSS 函数（异步入库需要公网 URL 给 MinerU）。
+func (h *KnowledgeHandler) SetOSSUpload(fn func(objectKey, filePath string) (string, error)) {
+	h.upload = fn
+}
+
+// IngestionTask 入库任务进度（前端轮询）。
+// GET /api/knowledge-bases/:id/ingestion-tasks/:taskId
+func (h *KnowledgeHandler) IngestionTask(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	taskID, err := strconv.ParseUint(c.Param("taskId"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid task id")
+		return
+	}
+	task, err := h.ingest.GetTask(c.Request.Context(), uint(taskID))
+	if err != nil {
+		resp.Fail(c, resp.CodeNotFound, "task not found")
+		return
+	}
+	resp.OK(c, task)
+}
+
+// ListIngestionTasks 某知识库的入库任务列表。
+// GET /api/knowledge-bases/:id/ingestion-tasks
+func (h *KnowledgeHandler) ListIngestionTasks(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	kbID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid kb id")
+		return
+	}
+	tasks, err := h.ingest.ListTasksByKb(c.Request.Context(), uint(kbID))
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"tasks": tasks})
+}
+
+// AdminListIngestionTasks 后台仪表盘：全量入库任务（所有知识库，带知识库名/上传用户）。
+// GET /api/admin/ingestion-tasks
+func (h *KnowledgeHandler) AdminListIngestionTasks(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	tasks, err := h.ingest.ListAllTasks(c.Request.Context(), 100)
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"tasks": tasks})
+}
+
+// AdminIngestionTask 后台仪表盘：单个任务完整详情（含大字段 parse_result/extract_result）。
+// GET /api/admin/ingestion-tasks/:taskId
+func (h *KnowledgeHandler) AdminIngestionTask(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	taskID, err := strconv.ParseUint(c.Param("taskId"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid task id")
+		return
+	}
+	task, err := h.ingest.GetTask(c.Request.Context(), uint(taskID))
+	if err != nil {
+		resp.Fail(c, resp.CodeNotFound, "task not found")
+		return
+	}
+	resp.OK(c, task)
 }
 
 // Meta 年级+学科元数据（建库下拉用）
@@ -169,6 +251,30 @@ func (h *KnowledgeHandler) ListFiles(c *gin.Context) {
 		files = []model.KnowledgeFile{}
 	}
 	resp.OK(c, files)
+}
+
+// ListFileChunks 查看某文档入库的具体内容（分块）。
+// GET /api/knowledge-bases/:id/chunks?file_name=...
+func (h *KnowledgeHandler) ListFileChunks(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid id")
+		return
+	}
+	fileName := c.Query("file_name")
+	if fileName == "" {
+		resp.Fail(c, resp.CodeBadRequest, "missing file_name")
+		return
+	}
+	chunks, err := h.svc.ListChunksByFile(c.Request.Context(), c.GetUint("user_id"), uint(id), fileName)
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	if chunks == nil {
+		chunks = []model.KnowledgeChunk{}
+	}
+	resp.OK(c, gin.H{"chunks": chunks})
 }
 
 func (h *KnowledgeHandler) DeleteFile(c *gin.Context) {
@@ -293,7 +399,25 @@ func (h *KnowledgeHandler) UploadFile(c *gin.Context) {
 		checkPdfToolsAvailability()
 	}
 
-	// 提取文本、分块、向量化入库
+	// 异步入库（MinerU 解析 + 大模型拆题），HTTP 立即返回 task_id
+	if h.ingest != nil {
+		// 原始文件传 OSS（公网 URL 供 MinerU 精准 API 提交）
+		ossURL := ""
+		if h.upload != nil {
+			if u, err := h.upload("documents/"+file.Filename, tmpPath); err == nil {
+				ossURL = u
+			}
+		}
+		taskID, err := h.ingest.SubmitIngestion(c.Request.Context(), c.GetUint("user_id"), uint(kbID), file.Filename, ossURL, tmpPath)
+		if err != nil {
+			handleErr(c, err)
+			return
+		}
+		resp.OK(c, gin.H{"task_id": taskID, "status": "pending", "file_name": file.Filename})
+		return
+	}
+
+	// 同步兜底（ingest 未启用）：提取文本、分块、向量化入库
 	chunks, err := h.svc.CreateChunksFromFile(
 		c.Request.Context(),
 		c.GetUint("user_id"),

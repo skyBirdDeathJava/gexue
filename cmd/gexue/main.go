@@ -21,6 +21,7 @@ import (
 	"gexue/internal/config"
 	"gexue/internal/embedding"
 	"gexue/internal/model"
+	"gexue/internal/pkg/mineru"
 	"gexue/internal/pkg/oss"
 	"gexue/internal/pkg/sms"
 	"gexue/internal/pkg/volcengine"
@@ -107,7 +108,8 @@ func main() {
 		logger.Warn("volcengine ocr credentials not configured, image/pdf ocr disabled")
 	}
 
-	// 初始化 OSS（可选）
+	// 初始化 OSS（可选），上传函数供知识库与入库流水线共享
+	var ossUploadFn func(objectKey, filePath string) (string, error)
 	if cfg.OSS.AccessKeyID != "" && cfg.OSS.Bucket != "" {
 		ossUploader, err := oss.NewUploader(oss.Config{
 			AccessKeyID:     cfg.OSS.AccessKeyID,
@@ -119,18 +121,23 @@ func main() {
 		if err != nil {
 			logger.Warn("init oss uploader failed", zap.Error(err))
 		} else {
-			// 注入 OSS 上传函数：上传原始文件到 OSS
-			// objectKey: 原始文件的对象键，filePath: 本地临时路径
-			kbSvc.SetOSSUpload(func(objectKey, filePath string) (string, error) {
-				// 生成 OSS 对象键：documents/{timestamp}_{fileName}
+			ossUploadFn = func(objectKey, filePath string) (string, error) {
 				ossKey := oss.GenerateObjectKey(0, objectKey)
 				return ossUploader.Upload(ossKey, filePath)
-			})
+			}
+			kbSvc.SetOSSUpload(ossUploadFn)
 			logger.Info("oss uploader initialized")
 		}
 	}
 
-	kbHandler := api.NewKnowledgeHandler(kbSvc)
+	// 异步入库流水线（MinerU 解析 + 大模型拆题）
+	ingestSvc := service.NewIngestionService(kbRepo, emb, cfg.Chunk.MaxChunk, cfg.Chunk.Overlap,
+		&mineru.Config{Token: cfg.MinerU.Token, BaseURL: cfg.MinerU.BaseURL, Model: cfg.MinerU.Model},
+		cfg.LLM.DeepSeekV4BaseURL, cfg.LLM.DeepSeekV4APIKey, cfg.LLM.DeepSeekV4Model, cfg.QA.Enabled)
+	ingestSvc.SetOSSUpload(ossUploadFn)
+
+	kbHandler := api.NewKnowledgeHandler(kbSvc, ingestSvc)
+	kbHandler.SetOSSUpload(ossUploadFn)
 
 	// ---- 模拟测试 Agent ----
 	quizRepo := repo.NewQuizRepo(db)

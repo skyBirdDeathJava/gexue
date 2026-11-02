@@ -23,6 +23,20 @@ type Config struct {
 	OSS        OSS
 	VolcEngine VolcEngine
 	AliyunSMS  AliyunSMS
+	MinerU     MinerU
+	QA         QA
+}
+
+// QA 入库质检配置（会额外消耗 LLM 调用，可关闭）。
+type QA struct {
+	Enabled bool `mapstructure:"enabled"`
+}
+
+// MinerU 文档解析 API（精准解析 API，token 模式）
+type MinerU struct {
+	Token   string `mapstructure:"token"`
+	BaseURL string `mapstructure:"base_url"`
+	Model   string `mapstructure:"model"` // vlm / pipeline / MinerU-HTML
 }
 
 type Server struct {
@@ -111,6 +125,9 @@ func Load(path string) (*Config, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
+
+	// 质检默认开启（LLM 逐段对照 + PDF 抽样视觉复核）；config.yaml 里 qa.enabled=false 可关
+	v.SetDefault("qa.enabled", true)
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
@@ -226,6 +243,10 @@ func overrideFromEnv(cfg *Config) {
 	}
 	if v := os.Getenv("ALIYUN_SMS_TEMPLATE_CODE"); v != "" {
 		cfg.AliyunSMS.TemplateCode = v
+	}
+	// MinerU 文档解析 token（viper 不展开 ${} 占位符，须从 env 覆盖，否则按字面量 "${MINERU_TOKEN}" 请求必失败）
+	if v := os.Getenv("MINERU_TOKEN"); v != "" {
+		cfg.MinerU.Token = v
 	}
 }
 func bindEnv(v *viper.Viper, key, env string) {
