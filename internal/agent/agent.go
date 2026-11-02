@@ -20,6 +20,7 @@ type ChatInput struct {
 	UserID    uint   `json:"user_id"`
 	SessionID uint   `json:"session_id"`
 	Message   string `json:"message"`
+	TurnID    uint   `json:"turn_id,omitempty"` // 一轮对话 id（用户提问+AI回答共享）；0=由 persist 生成
 }
 
 // Frame SSE 流式帧。
@@ -47,6 +48,7 @@ type QuestionView struct {
 	Stem       string   `json:"stem"`
 	Options    []string `json:"options,omitempty"`
 	Difficulty int      `json:"difficulty"`
+	ImageURL   string   `json:"image_url,omitempty"` // 如图题携带的图片（OSS 公网 URL）
 }
 
 // RecommendView 总结帧携带的推荐知识点。

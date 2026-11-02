@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cloudwego/eino/adk"
 	einoModel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
@@ -207,6 +208,50 @@ var (
 // 用 \u 转义（Go 字符串语义）保证匹配到正确码点，避免字面量错成视觉相似字符。
 func normalizeDSMLDelim(text string) string {
 	return strings.NewReplacer("｜", "|", "‖", "|").Replace(text)
+}
+
+// visionGenModelInput 自定义 GenModelInput：识别消息里【图片】<url> 标记，把图片注入 UserInputMultiContent
+// image part —— 让多模态模型（deepseek-v4-flash-vision-exp）真正看到 search_kb 检索到的图。
+// 无图片标记时与 ADK 默认行为一致（Instruction 前置 + 原样传消息）。
+func visionGenModelInput(ctx context.Context, instruction string, input *adk.AgentInput) ([]*schema.Message, error) {
+	msgs := make([]*schema.Message, 0, len(input.Messages)+2)
+	if instruction != "" {
+		msgs = append(msgs, schema.SystemMessage(instruction))
+	}
+	var imageURLs []string
+	for _, m := range input.Messages {
+		if m == nil {
+			continue
+		}
+		msgs = append(msgs, m)
+		if u := extractImageURL(m.Content); u != "" {
+			imageURLs = append(imageURLs, u)
+		}
+	}
+	if len(imageURLs) > 0 {
+		parts := make([]schema.MessageInputPart, 0, len(imageURLs))
+		for _, u := range imageURLs {
+			url := u
+			parts = append(parts, schema.MessageInputPart{
+				Type: schema.ChatMessagePartTypeImageURL,
+				Image: &schema.MessageInputImage{
+					MessagePartCommon: schema.MessagePartCommon{URL: &url},
+				},
+			})
+		}
+		msgs = append(msgs, &schema.Message{Role: schema.User, UserInputMultiContent: parts})
+	}
+	return msgs, nil
+}
+
+// imgMarkerRe 匹配 search_kb 返回的图片标记 【图片】<url>。
+var imgMarkerRe = regexp.MustCompile(`【图片】\s*(\S+)`)
+
+func extractImageURL(content string) string {
+	if m := imgMarkerRe.FindStringSubmatch(content); len(m) == 2 {
+		return m[1]
+	}
+	return ""
 }
 
 // parseDSMLToolCall 识别模型输出里的 DSML 工具调用块，返回 (工具名, 参数JSON, 是否命中)。

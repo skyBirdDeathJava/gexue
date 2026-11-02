@@ -131,6 +131,28 @@ func (r *QuizRepo) AddTurns(ctx context.Context, turns []model.ChatTurn) error {
 	return r.db.WithContext(ctx).Create(&turns).Error
 }
 
+// MaxTurnID 会话内最大 turn_id（一轮对话分组用；无则 0）。
+func (r *QuizRepo) MaxTurnID(ctx context.Context, sessionID uint, out *uint) error {
+	return r.db.WithContext(ctx).Model(&model.ChatTurn{}).
+		Where("session_id = ?", sessionID).
+		Select("COALESCE(MAX(turn_id), 0)").
+		Scan(out).Error
+}
+
+// ListSessionKnowledgePoints 会话内练习过的知识点（去重，来自题目 knowledge_point 字段）。
+func (r *QuizRepo) ListSessionKnowledgePoints(ctx context.Context, sessionID uint) ([]string, error) {
+	var kps []string
+	if err := r.db.WithContext(ctx).
+		Model(&model.Question{}).
+		Where("session_id = ? AND knowledge_point <> ''", sessionID).
+		Distinct("knowledge_point").
+		Order("knowledge_point").
+		Pluck("knowledge_point", &kps).Error; err != nil {
+		return nil, err
+	}
+	return kps, nil
+}
+
 // ListTurns 会话最近 N 轮（新→旧，由调用方反转）。
 func (r *QuizRepo) ListTurns(ctx context.Context, sessionID uint, limit int) ([]model.ChatTurn, error) {
 	if limit <= 0 {

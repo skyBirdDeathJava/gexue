@@ -243,6 +243,8 @@ func (r *agentRegistry) agentConfig(row *imodel.Agent) (*adk.ChatModelAgentConfi
 		cfg.ToolsConfig = adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools},
 		}
+		// 专家挂自定义 GenModelInput：识别【图片】标记 → 注入 image part（视觉模型看图）
+		cfg.GenModelInput = visionGenModelInput
 	}
 	return cfg, nil
 }

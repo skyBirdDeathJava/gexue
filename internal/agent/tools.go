@@ -29,6 +29,7 @@ type llmQuestion struct {
 	Answer     string   `json:"answer" jsonschema:"description=the standard answer"`
 	Analysis   string   `json:"analysis,omitempty" jsonschema:"description=brief analysis or explanation"`
 	Difficulty int      `json:"difficulty,omitempty" jsonschema:"description=difficulty 1-5"`
+	ImageURL   string   `json:"image_url,omitempty" jsonschema:"description=image URL for 如图题 (attach the figure)"`
 }
 
 // toolSearchKbArgs search_kb 参数。
@@ -129,7 +130,15 @@ func (a *Agent) toolSearchKb(ctx context.Context, c *Ctx, argsJSON string) strin
 	if len(chunks) == 0 {
 		return "知识库中暂无「" + kp + "」相关内容。"
 	}
-	return "已检索到「" + kp + "」相关内容：\n" + chunkTexts(chunks)
+	// 附图片标记：如图题/图形题，视觉模型可看图（GenModelInput 识别【图片】注入 image part）
+	var sb strings.Builder
+	sb.WriteString("已检索到「" + kp + "」相关内容：\n" + chunkTexts(chunks))
+	for _, ch := range chunks {
+		if ch.ImageURL != "" {
+			sb.WriteString("\n【图片】" + ch.ImageURL)
+		}
+	}
+	return sb.String()
 }
 
 // ---- get_question：取当前题目（判分专家判断前先看题） ----
@@ -186,6 +195,7 @@ func (a *Agent) toolSaveQuestions(ctx context.Context, c *Ctx, argsJSON string) 
 			Analysis:       rq.Analysis,
 			Difficulty:     rq.Difficulty,
 			Source:         "ai",
+			ImageURL:       rq.ImageURL, // 如图题携带图片
 		}
 		if q.Difficulty < 1 {
 			q.Difficulty = diff
@@ -195,7 +205,7 @@ func (a *Agent) toolSaveQuestions(ctx context.Context, c *Ctx, argsJSON string) 
 			return "题目保存失败，请重试。"
 		}
 		views = append(views, QuestionView{
-			ID: q.ID, QType: normalizeQType(qtype, len(rq.Options)), Stem: q.Stem, Options: rq.Options, Difficulty: q.Difficulty,
+			ID: q.ID, QType: normalizeQType(qtype, len(rq.Options)), Stem: q.Stem, Options: rq.Options, Difficulty: q.Difficulty, ImageURL: rq.ImageURL,
 		})
 		c.Session.LastQuestionID = &q.ID
 	}
@@ -350,15 +360,16 @@ func (a *Agent) sessionStreakAndRate(ctx context.Context, c *Ctx) (streak int, r
 	return streak, rate
 }
 
-// pickNextKp 从知识库知识点中挑一个与当前不同的（进阶用）。
+// pickNextKp 从会话练习过的知识点中挑一个与当前不同的（进阶用）。
+// 知识点来源 = 题目 knowledge_point 字段（不再依赖 knowledge_points 表）。
 func (a *Agent) pickNextKp(ctx context.Context, c *Ctx, cur string) (string, bool) {
-	points, err := c.tk.kbRepo.ListPoints(ctx, c.KB.ID)
-	if err != nil || len(points) == 0 {
+	kps, err := c.tk.repo.ListSessionKnowledgePoints(ctx, c.Session.ID)
+	if err != nil || len(kps) == 0 {
 		return "", false
 	}
-	for _, p := range points {
-		if p.Name != cur {
-			return p.Name, true
+	for _, kp := range kps {
+		if kp != cur {
+			return kp, true
 		}
 	}
 	return "", false
@@ -484,9 +495,10 @@ func normalizeQType(qtype string, optionCount int) string {
 
 // ---- 检索 ----
 
-// chunkView 检索召回片段（出题语料）。
+// chunkView 检索召回片段（出题语料；含图片，供视觉模型看图）。
 type chunkView struct {
-	Content string
+	Content  string
+	ImageURL string // 图片 chunk 的 OSS URL（如图题）
 }
 
 // embSearchRaw 库内检索：已注入 retriever 时走双路召回（向量 + BM25）→ RRF → rerank；
@@ -516,7 +528,7 @@ func (a *Agent) embSearch(ctx context.Context, c *Ctx, query string, topK int) (
 	}
 	views := make([]chunkView, 0, len(chunks))
 	for _, ch := range chunks {
-		views = append(views, chunkView{Content: ch.ContentText})
+		views = append(views, chunkView{Content: ch.ContentText, ImageURL: ch.ImageURL})
 	}
 	return views, nil
 }
@@ -539,25 +551,8 @@ func chunkTexts(chunks []chunkView) string {
 	return b.String()
 }
 
-// pointNames 知识库下知识点名称列表（供推荐用，含父子层级用「父/子」表示）。
+// pointNames 会话练习过的知识点名称列表（供总结推荐用）。
+// 知识点来源 = 题目 knowledge_point 字段（不再依赖 knowledge_points 表）。
 func (a *Agent) pointNames(ctx context.Context, c *Ctx) ([]string, error) {
-	points, err := c.tk.kbRepo.ListPoints(ctx, c.KB.ID)
-	if err != nil {
-		return nil, err
-	}
-	byID := make(map[uint]model.KnowledgePoint, len(points))
-	for _, p := range points {
-		byID[p.ID] = p
-	}
-	names := make([]string, 0, len(points))
-	for _, p := range points {
-		if p.ParentID != nil {
-			if parent, ok := byID[*p.ParentID]; ok {
-				names = append(names, parent.Name+"/"+p.Name)
-				continue
-			}
-		}
-		names = append(names, p.Name)
-	}
-	return names, nil
+	return c.tk.repo.ListSessionKnowledgePoints(ctx, c.Session.ID)
 }

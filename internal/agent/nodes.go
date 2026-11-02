@@ -165,10 +165,11 @@ func (a *Agent) persist(ctx context.Context, c *Ctx) {
 
 	// 即使无文本也要记录工具调用日志
 	turn := model.ChatTurn{
-		SessionID:   c.Session.ID,
-		Role:        "assistant",
-		Content:     strings.Join(texts, "\n"),
-		Intent:      c.AgentIntent,
+		SessionID: c.Session.ID,
+		TurnID:    c.In.TurnID, // 一轮对话 id：与用户消息共享
+		Role:      "assistant",
+		Content:   strings.Join(texts, "\n"),
+		Intent:    c.AgentIntent,
 		ToolResults: nil,
 		Frames:      nil,
 	}

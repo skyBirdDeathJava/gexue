@@ -147,7 +147,9 @@ func (s *QuizService) ChatStream(ctx context.Context, userID, sessionID uint, me
 	if _, err := s.repo.GetSession(ctx, userID, sessionID); err != nil {
 		return nil, err
 	}
-	turn := model.ChatTurn{SessionID: sessionID, Role: "user", Content: message}
+	// 一轮对话 = 用户提问 + AI 回答（共享 turn_id）
+	turnID := s.nextTurnID(ctx, sessionID)
+	turn := model.ChatTurn{SessionID: sessionID, TurnID: turnID, Role: "user", Content: message}
 	if err := s.repo.AddTurns(ctx, []model.ChatTurn{turn}); err != nil {
 		return nil, err
 	}
@@ -155,7 +157,16 @@ func (s *QuizService) ChatStream(ctx context.Context, userID, sessionID uint, me
 		UserID:    userID,
 		SessionID: sessionID,
 		Message:   message,
+		TurnID:    turnID,
 	})
+}
+
+// nextTurnID 生成会话窗口内的一轮对话 id（递增，跨会话唯一则加会话前缀）。
+func (s *QuizService) nextTurnID(ctx context.Context, sessionID uint) uint {
+	// 取该会话最大 turn_id + 1（简单递增；可用时间戳/自增替代）
+	var max uint
+	_ = s.repo.MaxTurnID(ctx, sessionID, &max)
+	return max + 1
 }
 
 // UploadAnswerImageBytes 上传答题图片字节到 OSS，返回图片 URL。

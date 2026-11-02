@@ -50,6 +50,7 @@ type Question struct {
 	Analysis       string          `gorm:"type:text" json:"analysis,omitempty"`
 	Difficulty     int             `json:"difficulty"`
 	Source         string          `gorm:"size:8;default:ai" json:"source"`
+	ImageURL       string          `gorm:"column:image_url;size:512;default:''" json:"image_url,omitempty"` // 如图题携带的图片
 	CreatedAt      time.Time       `json:"created_at"`
 }
 
@@ -70,7 +71,8 @@ type AnswerRecord struct {
 type ChatTurn struct {
 	ID        uint   `gorm:"primaryKey" json:"id"`
 	SessionID uint   `gorm:"index" json:"session_id"`
-	Role      string `gorm:"size:16" json:"role"` // user / assistant
+	TurnID    uint   `gorm:"index" json:"turn_id"` // 一轮对话 id：用户提问 + AI 回答共享（会话窗口内一轮）
+	Role      string `gorm:"size:16" json:"role"`  // user / assistant
 	Content   string `gorm:"type:text" json:"content"`
 	// Agent 决策字段
 	Intent      string          `gorm:"size:32" json:"intent,omitempty"`          // generate / answer / followup / help / summarize / chitchat
