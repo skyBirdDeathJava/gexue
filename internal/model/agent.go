@@ -5,6 +5,12 @@ import "time"
 // TableName GORM 表名：agent_config。
 func (Agent) TableName() string { return "agent_config" }
 
+// AgentTool 可用工具清单（平台勾选技能用，来自 agent 注册表）。
+type AgentTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
 // Agent 动态 Agent 配置（DB 驱动：学科+年级 → 1 个路由 + 5 个专家子 agent）。
 // 每个 agent 行描述一个可运行的 adk.ChatModelAgent 所需字段：Name/Description/Instruction/Prompt、
 // Model、ToolsConfig(bindtools)、MaxIterations。年级差异化体现在 prompt 上（题型/知识点/判分逻辑）。

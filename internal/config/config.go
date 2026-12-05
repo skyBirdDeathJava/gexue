@@ -25,6 +25,17 @@ type Config struct {
 	AliyunSMS  AliyunSMS
 	MinerU     MinerU
 	QA         QA
+	CozeLoop   CozeLoop
+}
+
+// CozeLoop 可观测平台（扣子罗盘）上报配置。默认关闭，不影响既有链路。
+// workspace_id + api_token 必填；host 为空走 SDK 默认端点（loop.coze.cn），自部署时填内网地址。
+type CozeLoop struct {
+	Enabled     bool    `mapstructure:"enabled"`
+	Host        string  `mapstructure:"host"`         // 自部署 API Base URL；空用默认
+	WorkspaceID string  `mapstructure:"workspace_id"`
+	APIToken    string  `mapstructure:"api_token"`
+	SampleRate  float64 `mapstructure:"sample_rate"` // 采样率 0.0~1.0，确定性采样（同一次请求全 span 一致）
 }
 
 // QA 入库质检配置（会额外消耗 LLM 调用，可关闭）。
@@ -162,6 +173,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Chunk.Overlap == 0 {
 		cfg.Chunk.Overlap = 60
 	}
+	if cfg.CozeLoop.SampleRate == 0 {
+		cfg.CozeLoop.SampleRate = 1.0
+	}
 
 	// 环境变量覆盖（优先级高于配置文件）
 	overrideFromEnv(&cfg)
@@ -247,6 +261,26 @@ func overrideFromEnv(cfg *Config) {
 	// MinerU 文档解析 token（viper 不展开 ${} 占位符，须从 env 覆盖，否则按字面量 "${MINERU_TOKEN}" 请求必失败）
 	if v := os.Getenv("MINERU_TOKEN"); v != "" {
 		cfg.MinerU.Token = v
+	}
+	// CozeLoop 可观测（viper 不展开 ${}，须显式覆盖）
+	if v := os.Getenv("COZELOOP_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.CozeLoop.Enabled = b
+		}
+	}
+	if v := os.Getenv("COZELOOP_HOST"); v != "" {
+		cfg.CozeLoop.Host = v
+	}
+	if v := os.Getenv("COZELOOP_WORKSPACE_ID"); v != "" {
+		cfg.CozeLoop.WorkspaceID = v
+	}
+	if v := os.Getenv("COZELOOP_API_TOKEN"); v != "" {
+		cfg.CozeLoop.APIToken = v
+	}
+	if v := os.Getenv("COZELOOP_SAMPLE_RATE"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			cfg.CozeLoop.SampleRate = f
+		}
 	}
 }
 func bindEnv(v *viper.Viper, key, env string) {

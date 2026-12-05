@@ -22,6 +22,7 @@ type Deps struct {
 	Auth      *api.AuthHandler
 	Knowledge *api.KnowledgeHandler
 	Quiz      *api.QuizHandler
+	Agent     *api.AgentHandler
 	JWTSecret string
 }
 
@@ -38,6 +39,7 @@ func NewRouter(log *zap.Logger, deps Deps) *Router {
 	registerAuth(r, deps)
 	registerKnowledge(r, deps)
 	registerQuiz(r, deps)
+	registerAgents(r, deps)
 
 	return &Router{engine: r, log: log}
 }

@@ -40,6 +40,34 @@ func RRF(lists [][]model.KnowledgeChunk, k int) []model.KnowledgeChunk {
 	return res
 }
 
+// RRFScored 同 RRF，但返回每个 chunk 的融合分（监控/评测用）。
+func RRFScored(lists [][]model.KnowledgeChunk, k int) []model.ScoredChunk {
+	if k <= 0 {
+		k = DefaultRRFK
+	}
+	scores := make(map[string]float64)
+	byKey := make(map[string]model.KnowledgeChunk)
+	for _, list := range lists {
+		for rank, ch := range list {
+			key := chunkKey(ch)
+			scores[key] += 1.0 / float64(k+rank+1)
+			byKey[key] = ch
+		}
+	}
+	res := make([]model.ScoredChunk, 0, len(scores))
+	for key := range scores {
+		res = append(res, model.ScoredChunk{KnowledgeChunk: byKey[key], Score: scores[key]})
+	}
+	sort.SliceStable(res, func(i, j int) bool {
+		si, sj := scores[chunkKey(res[i].KnowledgeChunk)], scores[chunkKey(res[j].KnowledgeChunk)]
+		if si != sj {
+			return si > sj
+		}
+		return res[i].ID < res[j].ID
+	})
+	return res
+}
+
 // chunkKey chunk 的稳定去重键：ID 非 0 用 ID，否则退化用文本（测试/未落库场景）。
 func chunkKey(ch model.KnowledgeChunk) string {
 	if ch.ID != 0 {

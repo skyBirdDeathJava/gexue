@@ -20,15 +20,15 @@ const (
 type bm25Index struct {
 	docs     []model.KnowledgeChunk // 构建时持有的文档引用（Search 结果按此返回）
 	df       map[string]int         // 词 → 含该词的文档数
-	postings map[string][]bm25Hit
-	docLen   []int
-	avgdl    float64
+	postings map[string][]bm25Hit   // 词 → 出现它的文档列表
+	docLen   []int                  // 每篇文档的词数（长度）
+	avgdl    float64                // 全库平均文档长度
 }
 
 // bm25Hit 词在某文档中的出现。
 type bm25Hit struct {
-	doc int
-	tf  int
+	doc int // 文档下标
+	tf  int // term frequency：这个词在这篇文档里出现几次
 }
 
 // buildBM25Index 构建倒排索引。传入的 docs 会被索引持有引用（供 Search 返回结果）。
@@ -113,6 +113,56 @@ func (idx *bm25Index) Search(query string, topK int) []model.KnowledgeChunk {
 			break
 		}
 		res = append(res, idx.docs[doc])
+		if len(res) >= topK {
+			break
+		}
+	}
+	return res
+}
+
+// SearchScored 同 Search，但返回每个命中的 chunk + BM25 分数（监控/评测用）。
+func (idx *bm25Index) SearchScored(query string, topK int) []model.ScoredChunk {
+	if len(idx.docs) == 0 {
+		return nil
+	}
+	if topK <= 0 {
+		topK = 5
+	}
+	queryTokens := unique(defaultSegmenter().tokenize(query))
+	if len(queryTokens) == 0 {
+		return nil
+	}
+	n := len(idx.docs)
+	scores := make(map[int]float64, len(idx.docs))
+	for _, t := range queryTokens {
+		df := idx.df[t]
+		if df == 0 {
+			continue
+		}
+		idf := math.Log((float64(n-df)+0.5)/(float64(df)+0.5) + 1)
+		for _, hit := range idx.postings[t] {
+			docLen := idx.docLen[hit.doc]
+			denom := float64(hit.tf) + bm25K1*(1-bm25B+bm25B*float64(docLen)/idx.avgdl)
+			scores[hit.doc] += idf * float64(hit.tf) * (bm25K1 + 1) / denom
+		}
+	}
+	order := make([]int, 0, len(scores))
+	for doc := range scores {
+		order = append(order, doc)
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		di, dj := order[i], order[j]
+		if scores[di] != scores[dj] {
+			return scores[di] > scores[dj]
+		}
+		return idx.docs[di].ID < idx.docs[dj].ID
+	})
+	res := make([]model.ScoredChunk, 0, topK)
+	for _, doc := range order {
+		if scores[doc] <= 0 {
+			break
+		}
+		res = append(res, model.ScoredChunk{KnowledgeChunk: idx.docs[doc], Score: scores[doc]})
 		if len(res) >= topK {
 			break
 		}
