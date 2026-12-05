@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/pgvector/pgvector-go"
 	"gorm.io/gorm"
@@ -142,6 +143,18 @@ func (r *KnowledgeRepo) DeleteChunksByFile(ctx context.Context, kbID uint, fileN
 	return nil
 }
 
+// DeleteChunkByID 删除单个 chunk（后台人工清理用，如幻觉/错误内容）。
+func (r *KnowledgeRepo) DeleteChunkByID(ctx context.Context, id uint) error {
+	res := r.db.WithContext(ctx).Where("id = ?", id).Delete(&model.KnowledgeChunk{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // SearchInKb 库内语义检索（HNSW + 余弦），按 chunk 召回。
 //
 // 注意：不能写成 Order(gorm.Expr("content_vec <=> ?::vector", vec)) —— GORM 的
@@ -160,6 +173,23 @@ func (r *KnowledgeRepo) SearchInKb(ctx context.Context, kbID uint, vec pgvector.
 		Limit(topK).
 		Find(&chunks).Error
 	return chunks, err
+}
+
+// SearchInKbScored 同 SearchInKb，但额外返回每个 chunk 的余弦距离（监控/评测用）。
+func (r *KnowledgeRepo) SearchInKbScored(ctx context.Context, kbID uint, vec pgvector.Vector, topK int) ([]model.ScoredChunk, error) {
+	if topK <= 0 {
+		topK = 5
+	}
+	var out []model.ScoredChunk
+	err := r.db.WithContext(ctx).
+		Model(&model.KnowledgeChunk{}).
+		Select("*, content_vec <=> ?::vector AS score", vec).
+		Where("kb_id = ?", kbID).
+		Where("content_vec IS NOT NULL").
+		Clauses(clause.OrderBy{Expression: clause.Expr{SQL: "content_vec <=> ?::vector", Vars: []interface{}{vec}}}).
+		Limit(topK).
+		Scan(&out).Error
+	return out, err
 }
 
 // ListChunksForSearch 拉取 kb 内全部分块（仅检索所需字段，不含 content_vec），
@@ -183,4 +213,102 @@ func (r *KnowledgeRepo) CountChunks(ctx context.Context, kbID uint) (int64, erro
 		Where("kb_id = ?", kbID).
 		Count(&count).Error
 	return count, err
+}
+
+// ---- 检索监控（retrieval_logs / eval） ----
+
+// SaveRetrievalLog 记录一次检索。
+func (r *KnowledgeRepo) SaveRetrievalLog(ctx context.Context, log *model.RetrievalLog) error {
+	return r.db.WithContext(ctx).Create(log).Error
+}
+
+// ListRetrievalLogs 检索日志（倒序限条数；kbID=0 不过滤；query 非空按关键词模糊过滤）。
+func (r *KnowledgeRepo) ListRetrievalLogs(ctx context.Context, kbID uint, query string, limit int) ([]model.RetrievalLog, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := r.db.WithContext(ctx).Model(&model.RetrievalLog{})
+	if kbID > 0 {
+		q = q.Where("kb_id = ?", kbID)
+	}
+	if kw := strings.TrimSpace(query); kw != "" {
+		// 同时匹配实际检索词与用户原始输入（Agent 路径 query 是改写后的知识点）
+		q = q.Where("query ILIKE ? OR user_query ILIKE ?", "%"+kw+"%", "%"+kw+"%")
+	}
+	var out []model.RetrievalLog
+	err := q.Order("id DESC").Limit(limit).Find(&out).Error
+	return out, err
+}
+
+// ListEvalCases 某知识库评测集。
+func (r *KnowledgeRepo) ListEvalCases(ctx context.Context, kbID uint) ([]model.RetrievalEvalCase, error) {
+	q := r.db.WithContext(ctx).Model(&model.RetrievalEvalCase{})
+	if kbID > 0 {
+		q = q.Where("kb_id = ?", kbID)
+	}
+	var out []model.RetrievalEvalCase
+	err := q.Order("id ASC").Find(&out).Error
+	return out, err
+}
+
+func (r *KnowledgeRepo) CreateEvalCase(ctx context.Context, c *model.RetrievalEvalCase) error {
+	return r.db.WithContext(ctx).Create(c).Error
+}
+
+func (r *KnowledgeRepo) DeleteEvalCase(ctx context.Context, id uint) error {
+	return r.db.WithContext(ctx).Delete(&model.RetrievalEvalCase{}, id).Error
+}
+
+// CreateEvalRun 建评测运行（回填 ID）。
+func (r *KnowledgeRepo) CreateEvalRun(ctx context.Context, run *model.RetrievalEvalRun) error {
+	return r.db.WithContext(ctx).Create(run).Error
+}
+
+// ListEvalRuns 评测运行列表（倒序）。
+func (r *KnowledgeRepo) ListEvalRuns(ctx context.Context, kbID uint, limit int) ([]model.RetrievalEvalRun, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	q := r.db.WithContext(ctx).Model(&model.RetrievalEvalRun{})
+	if kbID > 0 {
+		q = q.Where("kb_id = ?", kbID)
+	}
+	var out []model.RetrievalEvalRun
+	err := q.Order("id DESC").Limit(limit).Find(&out).Error
+	return out, err
+}
+
+func (r *KnowledgeRepo) GetEvalRun(ctx context.Context, id uint) (*model.RetrievalEvalRun, error) {
+	var run model.RetrievalEvalRun
+	if err := r.db.WithContext(ctx).First(&run, id).Error; err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
+// UpdateEvalRunAverages 评测完成后回填运行的平均指标。
+func (r *KnowledgeRepo) UpdateEvalRunAverages(ctx context.Context, run *model.RetrievalEvalRun) error {
+	return r.db.WithContext(ctx).Model(&model.RetrievalEvalRun{}).
+		Where("id = ?", run.ID).
+		Updates(map[string]any{
+			"avg_precision": run.AvgPrecision,
+			"avg_recall":    run.AvgRecall,
+			"avg_mrr":       run.AvgMRR,
+			"avg_ndcg":      run.AvgNDCG,
+		}).Error
+}
+
+// SaveEvalResults 批量存单 case 指标。
+func (r *KnowledgeRepo) SaveEvalResults(ctx context.Context, results []model.RetrievalEvalResult) error {
+	if len(results) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Create(&results).Error
+}
+
+// ListEvalResultsByRun 某次运行的全部 case 指标。
+func (r *KnowledgeRepo) ListEvalResultsByRun(ctx context.Context, runID uint) ([]model.RetrievalEvalResult, error) {
+	var out []model.RetrievalEvalResult
+	err := r.db.WithContext(ctx).Where("run_id = ?", runID).Order("id ASC").Find(&out).Error
+	return out, err
 }

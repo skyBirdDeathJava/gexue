@@ -32,4 +32,16 @@ func registerKnowledge(r *gin.Engine, deps Deps) {
 	// 后台仪表盘：全量入库任务（隐藏入口：前端三击"个学"图标）
 	g.GET("/admin/ingestion-tasks", h.AdminListIngestionTasks)
 	g.GET("/admin/ingestion-tasks/:taskId", h.AdminIngestionTask)
+	// 后台：质检漏项重跑补拆 / 人工补录 chunk / 删除 chunk
+	g.POST("/admin/ingestion-tasks/:taskId/repair", h.AdminRepairIngestionTask)
+	g.POST("/admin/ingestion-tasks/:taskId/chunks", h.AdminAddTaskChunk)
+	g.DELETE("/admin/chunks/:id", h.AdminDeleteChunk)
+	// 后台：检索监控（日志 + 评测）
+	g.GET("/admin/retrieval-logs", h.AdminRetrievalLogs)
+	g.GET("/admin/retrieval-eval/cases", h.AdminEvalCases)
+	g.POST("/admin/retrieval-eval/cases", h.AdminCreateEvalCase)
+	g.DELETE("/admin/retrieval-eval/cases/:id", h.AdminDeleteEvalCase)
+	g.POST("/admin/retrieval-eval/run", h.AdminRunEval)
+	g.GET("/admin/retrieval-eval/runs", h.AdminEvalRuns)
+	g.GET("/admin/retrieval-eval/runs/:id", h.AdminEvalRunResults)
 }

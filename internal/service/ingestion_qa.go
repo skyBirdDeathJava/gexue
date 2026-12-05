@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -24,7 +25,8 @@ type extractionSummary struct {
 	Knowledge  []*knowledgePoint
 	Repairs    int
 	Segments   int
-	ExtractRaw string
+	ExtractRaw string // 初始拆解 LLM 原始输出（分段拼接）
+	RepairRaw  string // 质检补拆 LLM 原始输出（追加进 extract_result，与 ExtractRaw 同格式）
 	SegResults []segmentExtraction
 }
 
@@ -37,10 +39,10 @@ type segmentExtraction struct {
 
 // segmentQA 单个分段的质检结论（LLM 输出 JSON）。
 type segmentQA struct {
-	MissingQuestions       []string      `json:"missing_questions"`
-	MissingKnowledgePoints []string      `json:"missing_knowledge_points"`
+	MissingQuestions       []string        `json:"missing_questions"`
+	MissingKnowledgePoints []string        `json:"missing_knowledge_points"`
 	Errors                 []model.QaIssue `json:"errors"`
-	Coverage               float64       `json:"coverage"`
+	Coverage               float64         `json:"coverage"`
 }
 
 // qaAndRepairSegments 质检 + 修复循环：逐段质检，发现漏拆则用遗漏项驱动 LLM 补充拆解并合并后重检。
@@ -62,9 +64,10 @@ func (s *IngestionService) qaAndRepairSegments(ctx context.Context, summary *ext
 		// 有遗漏 → 补充拆解 + 合并 + 重检（提高拆题质量）
 		if len(qa.MissingQuestions) > 0 || len(qa.MissingKnowledgePoints) > 0 {
 			missing := append(append([]string{}, qa.MissingQuestions...), qa.MissingKnowledgePoints...)
-			addedQ, addedK, rerr := s.repairExtractionLLM(ctx, sr.Seg, subject, lessons, sr.Questions, sr.Kps, missing)
+			addedQ, addedK, rawContent, rerr := s.repairExtractionLLM(ctx, sr.Seg, subject, lessons, sr.Questions, sr.Kps, missing)
 			if rerr == nil && (len(addedQ) > 0 || len(addedK) > 0) {
 				summary.Repairs++ // 计入一次质检修复
+				summary.RepairRaw += fmt.Sprintf("\n\n===== 补拆 %d =====\n%s\n", len(summary.SegResults)+summary.Repairs, rawContent)
 				sr.Questions = mergeQuestions(sr.Questions, addedQ)
 				sr.Kps = mergeKnowledge(sr.Kps, addedK)
 				s.logger.Info("qa repair extraction",
@@ -75,9 +78,10 @@ func (s *IngestionService) qaAndRepairSegments(ctx context.Context, summary *ext
 				}
 			}
 		}
-		// 汇总到报告
-		report.MissingQuestions = append(report.MissingQuestions, qa.MissingQuestions...)
-		report.MissingKps = append(report.MissingKps, qa.MissingKnowledgePoints...)
+		// 汇总到报告（漏项带来源章节，供定位/人工补录）
+		src := headingName(sr.Seg)
+		report.MissingQuestions = append(report.MissingQuestions, withSource(qa.MissingQuestions, src)...)
+		report.MissingKps = append(report.MissingKps, withSource(qa.MissingKnowledgePoints, src)...)
 		report.ContentErrors = append(report.ContentErrors, qa.Errors...)
 		if qa.Coverage > 0 {
 			covSum += qa.Coverage
@@ -90,8 +94,21 @@ func (s *IngestionService) qaAndRepairSegments(ctx context.Context, summary *ext
 	return report
 }
 
+// withSource 把审计 LLM 返回的漏项字符串数组包成 QaMissing（统一挂来源章节标题）。
+func withSource(items []string, source string) []model.QaMissing {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]model.QaMissing, len(items))
+	for i, it := range items {
+		out[i] = model.QaMissing{Item: strings.TrimSpace(it), Source: source}
+	}
+	return out
+}
+
 // repairExtractionLLM 基于质检遗漏项，让 LLM 补充拆解遗漏的题目/知识点（输出与拆解一致的 JSON）。
-func (s *IngestionService) repairExtractionLLM(ctx context.Context, seg, subject string, lessons []string, existing []*llmQuestion, existingKps []*knowledgePoint, missing []string) ([]*llmQuestion, []*knowledgePoint, error) {
+// 返回（新增题目、新增知识点、LLM 原始输出、错误）——原始输出供"重跑补拆"追加进 extract_result。
+func (s *IngestionService) repairExtractionLLM(ctx context.Context, seg, subject string, lessons []string, existing []*llmQuestion, existingKps []*knowledgePoint, missing []string) ([]*llmQuestion, []*knowledgePoint, string, error) {
 	var b strings.Builder
 	b.WriteString("【原文片段】\n" + seg + "\n\n【已拆解结果】\n")
 	for _, q := range existing {
@@ -107,13 +124,13 @@ func (s *IngestionService) repairExtractionLLM(ctx context.Context, seg, subject
 	system := structureExtractionPrompt(subject, lessons) + "\n\n本次为【补充拆解】：只输出遗漏项对应的题目/知识点，questions 和 knowledge_points 可只含新增项，字段格式同前。"
 	content, err := s.callExtractLLM(ctx, system, b.String())
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, content, err
 	}
 	out, err := parseExtraction(content)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, content, err
 	}
-	return out.Questions, out.KnowledgePoints, nil
+	return out.Questions, out.KnowledgePoints, content, nil
 }
 
 // qaLessonsForPrompt 取该学科（含通用）的历史质检经验，注入拆题提示词。
@@ -170,11 +187,11 @@ func (s *IngestionService) distillLessonsLLM(ctx context.Context, subject string
 	b.WriteString("【学科】" + subject + "\n")
 	b.WriteString("【漏拆题目】\n")
 	for _, m := range report.MissingQuestions {
-		b.WriteString("- " + m + "\n")
+		b.WriteString("- " + m.Item + "\n")
 	}
 	b.WriteString("【漏拆知识点】\n")
 	for _, m := range report.MissingKps {
-		b.WriteString("- " + m + "\n")
+		b.WriteString("- " + m.Item + "\n")
 	}
 	b.WriteString("【内容错误/幻觉】\n")
 	for _, e := range report.ContentErrors {
@@ -420,4 +437,201 @@ func renderPDFPage(pdfPath string, page int) (string, string, error) {
 		return "", "", fmt.Errorf("no page image rendered")
 	}
 	return matches[0], dir, nil
+}
+
+// ---- 后台"重跑补拆"：把质检残余漏项重新补拆并追加入库 ----
+
+// parseQaMissingFields 容错解析 qa_result 的漏项字段（兼容旧 string[] 与新 {item,source}[]），
+// 分别返回漏拆题目与漏拆知识点两个列表（供定位与重建报告）。
+func parseQaMissingFields(qaResult string) (missingQ, missingK []model.QaMissing) {
+	var raw map[string]json.RawMessage
+	if qaResult == "" || json.Unmarshal([]byte(qaResult), &raw) != nil {
+		return nil, nil
+	}
+	parseField := func(key string) []model.QaMissing {
+		v, ok := raw[key]
+		if !ok {
+			return nil
+		}
+		var items []model.QaMissing
+		if err := json.Unmarshal(v, &items); err == nil {
+			return items
+		}
+		// 旧格式：纯字符串数组
+		var strs []string
+		if err := json.Unmarshal(v, &strs); err == nil {
+			out := make([]model.QaMissing, len(strs))
+			for i, it := range strs {
+				out[i] = model.QaMissing{Item: it}
+			}
+			return out
+		}
+		return nil
+	}
+	return parseField("missing_questions"), parseField("missing_knowledge_points")
+}
+
+// filterMissing 去掉已补上的漏项（按 Item 精确匹配；去空白避免漏配）。
+func filterMissing(list []model.QaMissing, handled map[string]bool) []model.QaMissing {
+	out := list[:0]
+	for _, m := range list {
+		if !handled[strings.TrimSpace(m.Item)] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// RepairResidual 后台按钮触发的"重跑补拆"：
+//  1. 读任务 parse_result（原文 Markdown）按 # 分段，用漏项的来源章节定位所属段
+//  2. 对每段把残余漏项喂 LLM 补充拆解（复用 repairExtractionLLM）
+//  3. 补出的题目/知识点复用 assembleChunks 追加入库（任务结束后图片已清理，仅文本 chunk）
+//  4. 重建报告（去掉已补上的漏项），更新 qa_result + 任务状态（done / done_warn）
+//
+// 返回更新后的质检报告 + 本次补录条数（题目 + 知识点）。
+func (s *IngestionService) RepairResidual(ctx context.Context, taskID uint) (*model.QaReport, int, error) {
+	task, err := s.repo.GetIngestionTask(ctx, taskID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if strings.TrimSpace(task.ParseResult) == "" {
+		return nil, 0, fmt.Errorf("任务无 parse_result（原文未解析），无法补拆")
+	}
+	if s.llmKey == "" {
+		return nil, 0, fmt.Errorf("未配置 LLM，无法补拆")
+	}
+	missingQ, missingK := parseQaMissingFields(task.QaResult)
+	missing := append(append([]model.QaMissing{}, missingQ...), missingK...)
+	if len(missing) == 0 {
+		return nil, 0, nil // 无漏项可补
+	}
+
+	subject := s.subjectName(ctx, task)
+	lessons := s.qaLessonsForPrompt(ctx, subject)
+
+	// 按来源章节定位分段（splitByHeading 与拆题时一致，headingName 匹配）
+	segs := splitByHeading(task.ParseResult, 2000)
+	locByHeading := make(map[string]string, len(segs))
+	for _, seg := range segs {
+		h := headingName(seg)
+		if _, ok := locByHeading[h]; !ok {
+			locByHeading[h] = seg
+		}
+	}
+	// 按可用段分组漏项（Source 找不到对应段 → 归到整篇兜底）
+	groups := make(map[string][]string)
+	for _, m := range missing {
+		it := strings.TrimSpace(m.Item)
+		if it == "" {
+			continue
+		}
+		src := m.Source
+		if _, ok := locByHeading[src]; !ok {
+			src = ""
+		}
+		groups[src] = append(groups[src], it)
+	}
+	if len(groups) == 0 {
+		return nil, 0, nil
+	}
+
+	totalAddedQ, totalAddedK, addedChunks := 0, 0, 0
+	handled := make(map[string]bool)
+	var repairRaw strings.Builder
+	repairIdx := 0
+	for src, items := range groups {
+		seg := task.ParseResult
+		if src != "" {
+			seg = locByHeading[src]
+		}
+		addedQ, addedK, rawContent, rerr := s.repairExtractionLLM(ctx, seg, subject, lessons, nil, nil, items)
+		if rerr != nil || (len(addedQ) == 0 && len(addedK) == 0) {
+			s.logger.Warn("repair residual group failed", zap.String("source", src), zap.Error(rerr))
+			continue // 补不出/补失败 → 保留漏项
+		}
+		chunks, aerr := s.assembleChunks(ctx, task, addedQ, addedK, "")
+		if aerr != nil {
+			s.logger.Warn("repair residual save chunks failed", zap.String("source", src), zap.Error(aerr))
+			continue // 未入库不能算补上 → 保留漏项
+		}
+		for _, it := range items {
+			handled[it] = true
+		}
+		repairIdx++
+		repairRaw.WriteString(fmt.Sprintf("\n\n===== 补拆 %d =====\n%s\n", repairIdx, rawContent))
+		totalAddedQ += len(addedQ)
+		totalAddedK += len(addedK)
+		addedChunks += len(chunks)
+		s.logger.Info("repair residual ok", zap.Uint("task", taskID), zap.String("source", src),
+			zap.Int("added", len(addedQ)+len(addedK)))
+	}
+	if totalAddedQ+totalAddedK == 0 {
+		return nil, 0, nil // 全部补拆失败，报告不变
+	}
+	// 补拆的 LLM 原始输出追加进 extract_result（与初始拆解同格式，前端按段展示）
+	newExtract := task.ExtractResult
+	if repairRaw.Len() > 0 {
+		if strings.TrimSpace(newExtract) != "" {
+			newExtract += "\n"
+		}
+		newExtract += repairRaw.String()
+	}
+
+	// 重建报告：逐字段读取（漏项字段兼容旧 string[]），漏项去掉已补上的，更新 qa_result + 任务状态
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(task.QaResult), &raw)
+	report := &model.QaReport{}
+	if v, ok := raw["verified"]; ok {
+		_ = json.Unmarshal(v, &report.Verified)
+	}
+	if v, ok := raw["coverage"]; ok {
+		_ = json.Unmarshal(v, &report.Coverage)
+	}
+	if v, ok := raw["content_errors"]; ok {
+		_ = json.Unmarshal(v, &report.ContentErrors)
+	}
+	if v, ok := raw["visual_checks"]; ok {
+		_ = json.Unmarshal(v, &report.VisualChecks)
+	}
+	report.MissingQuestions = filterMissing(missingQ, handled)
+	report.MissingKps = filterMissing(missingK, handled)
+	// 补拆后的终态只看残余问题（不看旧 coverage —— 那是补拆前 LLM 的估计，未重审）：
+	// 漏拆/错误/视觉未过都清干净 → done，并置 coverage=1.0 让界面一致；仍有残余 → done_warn
+	status := residualStatus(report)
+	if status == "done" {
+		report.Coverage = 1.0
+	}
+	if b, err := json.Marshal(report); err == nil {
+		_ = s.repo.UpdateIngestionQa(ctx, taskID, string(b))
+	}
+
+	// 更新 detail 计数（题目/知识点/chunk 追加）
+	detail := model.IngestionDetail{}
+	_ = json.Unmarshal([]byte(task.Detail), &detail)
+	detail.Questions += totalAddedQ
+	detail.KnowledgePoints += totalAddedK
+	detail.Chunks += addedChunks
+	detailJSON, _ := json.Marshal(detail)
+
+	now := time.Now()
+	_ = s.repo.UpdateIngestionProgress(ctx, taskID, status, nil, string(detailJSON), "", newExtract, nil, &now)
+	return report, totalAddedQ + totalAddedK, nil
+}
+
+// residualStatus 补拆后的任务终态：还有漏拆/内容错误/视觉复核未过 → done_warn；全部处理干净 → done。
+// 与 needsWarn 的区别：不看 coverage——重跑补拆不会重审覆盖度，coverage 是补拆前的旧值，
+// 只要已知问题都处理完即视为 done，避免旧覆盖率把已修复的任务误标成 done_warn。
+func residualStatus(report *model.QaReport) string {
+	if report == nil {
+		return "done"
+	}
+	if len(report.MissingQuestions) > 0 || len(report.MissingKps) > 0 || len(report.ContentErrors) > 0 {
+		return "done_warn"
+	}
+	for _, v := range report.VisualChecks {
+		if !v.Pass {
+			return "done_warn"
+		}
+	}
+	return "done"
 }

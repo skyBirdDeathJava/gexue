@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -113,10 +114,97 @@ func (s *IngestionService) ListAllTasks(ctx context.Context, limit int) ([]model
 	return s.repo.ListAllIngestionTasks(ctx, limit)
 }
 
+// ManualChunkInput 后台人工补录 chunk 的入参（漏项补录 / 内容修正）。
+type ManualChunkInput struct {
+	ContentType    string   `json:"content_type"` // question / knowledge / text
+	KnowledgePoint string   `json:"knowledge_point"`
+	Stem           string   `json:"stem"`
+	Options        []string `json:"options"`
+	Answer         string   `json:"answer"`
+	Analysis       string   `json:"analysis"`
+	Difficulty     int      `json:"difficulty"`
+	ImageURL       string   `json:"image_url"`
+}
+
+// AddManualChunk 后台人工补录：把一条缺失内容作为 chunk 写入知识库（embed + 落库）。
+// 挂到任务对应的 KB 与文件名下，便于溯源；seq 用 0（人工新增置顶）。
+func (s *IngestionService) AddManualChunk(ctx context.Context, taskID uint, in ManualChunkInput) (uint, error) {
+	task, err := s.repo.GetIngestionTask(ctx, taskID)
+	if err != nil {
+		return 0, err
+	}
+	text := strings.TrimSpace(in.Stem)
+	if text == "" {
+		return 0, fmt.Errorf("内容不能为空")
+	}
+	ct := in.ContentType
+	if ct != "question" && ct != "text" {
+		ct = "knowledge"
+	}
+	var contentText string
+	switch ct {
+	case "question":
+		contentText = questionToText(&llmQuestion{Stem: in.Stem, Options: in.Options, Answer: in.Answer, Analysis: in.Analysis})
+	case "text":
+		contentText = text
+	default:
+		if in.KnowledgePoint != "" {
+			contentText = in.KnowledgePoint + "：" + text
+		} else {
+			contentText = text
+		}
+	}
+	chunk := model.KnowledgeChunk{
+		KbID: task.KbID, Seq: 0, ContentText: contentText, Source: "manual",
+		FileName: task.FileName, ContentType: ct,
+		ImageURL: in.ImageURL, OSSUrl: task.OSSUrl,
+	}
+	vecs, err := s.emb.Embed(ctx, []string{contentText})
+	if err != nil {
+		return 0, fmt.Errorf("embed: %w", err)
+	}
+	chunk.ContentVec = pgvector.NewVector(vecs[0])
+	if err := s.repo.SaveChunks(ctx, []model.KnowledgeChunk{chunk}); err != nil {
+		return 0, err
+	}
+	return chunk.ID, nil
+}
+
+// DeleteManualChunk 后台删除单个 chunk（如质检发现的幻觉内容）。
+func (s *IngestionService) DeleteManualChunk(ctx context.Context, chunkID uint) error {
+	return s.repo.DeleteChunkByID(ctx, chunkID)
+}
+
 // ---- Worker ----
 
 // taskTimeout 单个入库任务的总超时。含质检（逐段审计+修复+重审+视觉复核+经验蒸馏）后任务可达 5-10 分钟。
 const taskTimeout = 15 * time.Minute
+
+// qaMinCoverage 质检合格覆盖率阈值（0-1）。低于此值或存在漏拆/错误/视觉未过即标 done_warn。
+// 不用 100%：LLM 的 coverage 是估计值，多数文档会落在 0.9x，卡 1.0 会大面积误报。
+const qaMinCoverage = 0.85
+
+// needsWarn 判断质检报告是否触发 done_warn：空拆解 / 覆盖率不足 / 有漏拆 / 有内容错误 / 有视觉复核未过。
+func needsWarn(qa *model.QaReport) bool {
+	if qa == nil {
+		return false
+	}
+	if qa.EmptyExtraction {
+		return true
+	}
+	if qa.Coverage < qaMinCoverage {
+		return true
+	}
+	if len(qa.MissingQuestions) > 0 || len(qa.MissingKps) > 0 || len(qa.ContentErrors) > 0 {
+		return true
+	}
+	for _, v := range qa.VisualChecks {
+		if !v.Pass {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *IngestionService) runWorker() {
 	for taskID := range s.queue {
@@ -194,11 +282,14 @@ func (s *IngestionService) processTask(ctx context.Context, taskID uint) error {
 	detailJSON, _ := json.Marshal(detail)
 
 	// ④ 质检：第3层 PDF 抽样视觉复核（deepseek-flash 视觉模型），合并进第2层报告；质检失败不阻塞入库
+	// 空拆解检测：题目+知识点全为 0 视为拆解失败（确定性信号，不依赖质检 LLM 的覆盖率估计，质检开不开都判）
+	emptyExtract := len(summary.Questions) == 0 && len(summary.Knowledge) == 0
 	var qaJSON string
 	if s.qaEnabled {
 		if qaReport == nil {
 			qaReport = &model.QaReport{}
 		}
+		qaReport.EmptyExtraction = emptyExtract
 		s.runQAAudit(ctx, task, local, markdown, qaReport)
 		qaReport.Verified = true
 		if b, err := json.Marshal(qaReport); err == nil {
@@ -208,9 +299,13 @@ func (s *IngestionService) processTask(ctx context.Context, taskID uint) error {
 		s.distillQaLessons(ctx, task, subject, qaReport)
 	}
 
-	// 终态：done + 细节 + 结束时间
+	// 终态：done / done_warn + 细节 + 结束时间。拆解为空必然告警；质检开启时再叠加覆盖率/漏拆/错误/视觉判定
+	status := "done"
+	if emptyExtract || (s.qaEnabled && qaReport != nil && needsWarn(qaReport)) {
+		status = "done_warn"
+	}
 	now = time.Now()
-	_ = s.repo.UpdateIngestionProgress(ctx, taskID, "done", nil, string(detailJSON), "", "", nil, &now) // 只记完成时间，保留开始时间
+	_ = s.repo.UpdateIngestionProgress(ctx, taskID, status, nil, string(detailJSON), "", "", nil, &now) // 只记完成时间，保留开始时间
 	if qaJSON != "" {
 		_ = s.repo.UpdateIngestionQa(ctx, taskID, qaJSON)
 	}
@@ -402,6 +497,18 @@ func (s *IngestionService) extractStructures(ctx context.Context, markdown, subj
 		if detected != "" && detected != subject {
 			s.logger.Warn("kb subject mismatch", zap.String("kb_subject", subject), zap.String("detected", detected))
 		}
+		// source 兜底：LLM 漏填 source 时用段标题
+		hn := headingName(seg)
+		for _, q := range qs {
+			if strings.TrimSpace(q.Source) == "" {
+				q.Source = hn
+			}
+		}
+		for _, k := range kps {
+			if strings.TrimSpace(k.Source) == "" {
+				k.Source = hn
+			}
+		}
 		summary.Questions = append(summary.Questions, qs...)
 		summary.Knowledge = append(summary.Knowledge, kps...)
 		summary.SegResults = append(summary.SegResults, segmentExtraction{Seg: seg, Questions: qs, Kps: kps})
@@ -413,6 +520,8 @@ func (s *IngestionService) extractStructures(ctx context.Context, markdown, subj
 	if s.qaEnabled {
 		qaReport = s.qaAndRepairSegments(ctx, summary, subject, lessons)
 	}
+	// 质检补拆的 LLM 原始输出也并入 extract_result，与初始拆解保持同格式（前端按段展示）
+	summary.ExtractRaw += summary.RepairRaw
 	// 修复可能新增题目/知识点，重聚合汇总
 	summary.Questions = nil
 	summary.Knowledge = nil
@@ -438,22 +547,24 @@ func headingName(seg string) string {
 // lessons 为历史质检经验（跨文档积累的易错点），注入提示词让拆题更健壮。
 // 输出 JSON：{"doc_type","detected_subject","questions","knowledge_points"}。
 func structureExtractionPrompt(subject string, lessons []string) string {
-	base := `你是教育内容结构化提取器。输入教材 Markdown 文本，输出 JSON：{"doc_type":"question|knowledge|mixed", "detected_subject":"<内容实际学科>", "questions":[{"qtype","knowledge_point","stem","options","answer","analysis","difficulty","image_url"}], "knowledge_points":[{"name","content","image_url"}]}。
+	base := `你是教育内容结构化提取器。输入教材 Markdown 文本，输出 JSON：{"doc_type":"question|knowledge|mixed", "detected_subject":"<内容实际学科>", "questions":[{"qtype","knowledge_point","stem","options","answer","analysis","difficulty","image_url","source"}], "knowledge_points":[{"name","content","image_url","source"}]}。
 
 【doc_type】判断整份内容类型：question=主要是题目 / knowledge=主要是知识 / mixed=题目与知识混合。
 【detected_subject】判断内容实际学科（用于校验知识库建错学科）：数学/语文/英语/其他。
 
 【题目 questions】有明确题目结构（题干/选项/答案）的内容：
 - **一道完整题 = 一个单元**：题干+选项+答案+解析+知识点完整，不跨题合并、不拆题
+- **qtype 规则：最契合的题型先看是否在本学科【题型枚举】内——在则用枚举值；不在（文档特有题型，如涂色/排序/画一画/连词成句）则由你识别并用简洁词命名；禁止空值**
 - 题干含图片引用 ![](images/xx.jpg) 时，把图片 URL 原样放入 image_url 字段
 - 公式以 $...$ / $$...$$ 原样保留在 stem/analysis
 
 【知识块 knowledge_points】纯知识内容（无题目结构）：公式/概念/定义/课文原文/单词表/语法规则/例题讲解
 - **一个语义完整、可独立引用/独立出题的知识点 = 一个单元**
-- name = 知识点名（如"长方形面积公式""《静夜思》原文"）
+- name = 知识点名，**优先用本学科【知识点体系】里的词**（如"长方形面积公式""一般现在时""《静夜思》原文"）
 - content = 该知识点完整内容（公式用 $...$，含图则 image_url 填图）
 - 粒度：一段含多个知识点时拆分，一个知识点跨段时合并；避免过碎或过大
 
+- **source 字段**：每个 question/knowledge_point 必须带，值为该内容所属的章节标题（所在 # 标题；无标题写"无标题"），用于定位与人工核对
 - 目录/说明/无实质内容跳过
 - 只输出 JSON，不要多余文字
 
@@ -471,21 +582,22 @@ func structureExtractionPrompt(subject string, lessons []string) string {
 	case "数学":
 		prompt = base + `
 【数学约定】
-- qtype：select（选择）/ fill（填空）/ apply（应用/计算/几何）
-- knowledge_point 用数学知识点（如"分数乘法""长方形面积""百分数"）
-- 图形题题干写"如图…"，image_url 填对应的图；几何公式 $S=πr^2$ 等原样保留`
+- 题型枚举 qtype：select（选择）/ fill（填空）/ judge（判断）/ calc（计算：口算·竖式·脱式·简便运算）/ apply（应用·解决问题）/ match（连线·搭配）/ geometry（几何·图形：求周长面积体积角）/ unit（单位换算）/ pattern（找规律）
+- 知识点体系 knowledge_point：数与代数（整数·加减乘除·分数·小数·百分数·倍数因数·四则混合·方程·估算）、图形与几何（长方形·正方形·三角形·圆·周长·面积·体积·角·对称·平移旋转·方向位置）、量的计量（长度·质量·时间·人民币·单位换算）、统计与概率（统计表·平均数·可能性）、解决问题（路程·工程·鸡兔同笼·和差倍·植树·归一归总）、探索规律（数字规律·图形规律）
+- 图形题题干写"如图…"，image_url 填对应的图；几何公式 $S=πr^2$ 等原样保留
+- 判定：纯计算归 calc，几何求周长/面积/体积归 geometry，日常生活情境题归 apply，找规律归 pattern`
 	case "语文":
 		prompt = base + `
 【语文约定】
-- qtype：select（选择）/ fill（填空）/ apply（应用/阅读/作文）
-- knowledge_point 用语文知识点（如"拼音""病句""修辞""古诗填空"）
-- 看图写话题 image_url 填图；古诗原文/赏析入知识块或题目原样保留`
+- 题型枚举 qtype：select（选择）/ fill（填空·默写）/ judge（判断）/ match（连线）/ dictation（看拼音写词语·听写）/ correct（病句修改）/ transform（句式转换·仿写·扩缩句）/ reading（阅读理解）/ recite（古诗默写·背诵）/ essay（作文·看图写话）
+- 知识点体系 knowledge_point：拼音（声母·韵母·整体认读音节·拼写规则）、汉字（笔画笔顺·偏旁部首·查字典·多音字·形近字·同音字）、词语（近义词·反义词·成语·量词·叠词·关联词）、句子（句式转换·病句·修辞·标点符号）、古诗文（古诗·文言文·名言警句·默写）、阅读（记叙文·说明文·童话寓言·非连续性文本）、写作（看图写话·写人记事·写景状物·日记·书信）、文学常识（课文内容·作者·名著）
+- 看图写话题 essay，古诗背诵默写 recite；古诗原文/赏析入知识块或题目原样保留`
 	case "英语":
 		prompt = base + `
 【英语约定】
-- qtype：select（选择）/ fill（填空）/ apply（阅读/写作）
-- knowledge_point 用英语知识点（如"一般现在时""26字母""家庭词汇"）
-- 看图说词/配图题 image_url 填图，题干给单词线索；单词表整体作为一个知识块`
+- 题型枚举 qtype：select（选择）/ fill（填空·根据首字母或图片填词）/ judge（判断正误）/ match（连线）/ listen（听力）/ arrange（连词成句·排序）/ read（阅读理解）/ correct（改错）/ translate（翻译·中英互译）/ write（写作·看图写话·仿写）
+- 知识点体系 knowledge_point：语音（字母·音标·自然拼读·字母组合）、词汇（话题词族：家庭·学校·食物·动物·颜色·数字·时间·季节·天气·职业·交通工具·水果·身体）、语法（名词单复数·名词所有格·代词·冠词·形容词·副词·介词·情态动词·be动词·一般现在时·现在进行时·一般过去时·there be·陈述句·疑问句·感叹句）、句型（日常交际·情景对话·购物·问路·问候）、阅读（短文理解·信息匹配）、写作（仿写·看图写话）
+- 看图说词/配图题 image_url 填图，题干给单词线索；单词表整体作为一个知识块（词汇类）`
 	}
 	// 注入历史质检经验（跨文档积累的易错点）
 	if len(lessons) > 0 {
@@ -603,6 +715,7 @@ type knowledgePoint struct {
 	Name     string `json:"name"`
 	Content  string `json:"content"`
 	ImageURL string `json:"image_url,omitempty"`
+	Source   string `json:"source,omitempty"` // 所属章节标题（LLM 附，定位/人工核对用）
 }
 
 func (k *knowledgePoint) UnmarshalJSON(b []byte) error {
@@ -613,6 +726,7 @@ func (k *knowledgePoint) UnmarshalJSON(b []byte) error {
 	k.Name = jsonString(raw, "name")
 	k.Content = jsonString(raw, "content")
 	k.ImageURL = jsonString(raw, "image_url")
+	k.Source = jsonString(raw, "source")
 	return nil
 }
 
@@ -628,6 +742,7 @@ type llmQuestion struct {
 	KnowledgePoint string   `json:"knowledge_point,omitempty"`
 	QType          string   `json:"qtype,omitempty"`
 	ImageURL       string   `json:"image_url,omitempty"`
+	Source         string   `json:"source,omitempty"` // 所属章节标题（LLM 附，定位/人工核对用）
 }
 
 func (q *llmQuestion) UnmarshalJSON(b []byte) error {
@@ -641,6 +756,7 @@ func (q *llmQuestion) UnmarshalJSON(b []byte) error {
 	q.KnowledgePoint = jsonString(raw, "knowledge_point")
 	q.QType = jsonString(raw, "qtype")
 	q.ImageURL = jsonString(raw, "image_url")
+	q.Source = jsonString(raw, "source")
 	if v, ok := raw["options"]; ok {
 		if err := json.Unmarshal(v, &q.Options); err != nil {
 			// 数组解析失败：LLM 可能把选项输出成一段文本（如 "A. xx B. yy"）
@@ -708,6 +824,24 @@ func questionToText(q *llmQuestion) string {
 	return strings.TrimSpace(sb.String())
 }
 
+// rewriteContentImage 把正文里的相对图片引用重写成迁移后的 OSS URL；迁移失败则剥掉该引用。
+// 防止检索内容 / agent 出题时捡到 MinerU 的相对路径 images/xx.jpg（前端无法访问）。
+// ref 为 LLM 输出的 image_url（相对 images/xx.jpg 或公网 URL）；oss 为迁移后的 URL（空 = 迁移失败）。
+func rewriteContentImage(content, ref, oss string) string {
+	if ref != "" && !strings.HasPrefix(ref, "http") && oss != "" {
+		content = strings.ReplaceAll(content, ref, oss)
+	}
+	// 剥掉仍指向 images/ 的相对 markdown 引用（迁移失败 or 正文里多余引用）
+	return stripRelativeImageRefs(content)
+}
+
+var relativeImageRefRe = regexp.MustCompile(`!\[[^\]]*\]\(images/[^)]*\)`)
+
+// stripRelativeImageRefs 去掉正文里指向本地 images/ 的 markdown 图引用（保留已是公网 URL 的）。
+func stripRelativeImageRefs(s string) string {
+	return relativeImageRefRe.ReplaceAllString(s, "")
+}
+
 // assembleChunks 组装入库：**题目 / 知识块各一个语义单元 chunk**（大模型已结构化，无需再 Split）→ embedding → SaveChunks。
 // - questions → content_type=question（供"题库相似出题"）
 // - knowledge_points → content_type=knowledge（供"基于知识出题"）
@@ -726,9 +860,11 @@ func (s *IngestionService) assembleChunks(ctx context.Context, task *model.Inges
 		if err != nil {
 			s.logger.Warn("migrate image failed", zap.String("img", q.ImageURL), zap.Error(err))
 		}
+		// 正文里相对图引用重写成 OSS URL（迁移失败则剥掉），避免检索/出题捡到 images/ 坏路径
+		qContent := rewriteContentImage(questionToText(q), q.ImageURL, imgURL)
 		// 文本 chunk 本身携带 ImageURL：检索命中该题 → 图随文字直接给模型看
 		ch := model.KnowledgeChunk{
-			KbID: task.KbID, Seq: seq, ContentText: questionToText(q), Source: "mineru",
+			KbID: task.KbID, Seq: seq, ContentText: qContent, Source: "mineru",
 			FileName: task.FileName, ContentType: "question", ImageURL: imgURL,
 			OSSUrl: task.OSSUrl, // 原始文件 URL（供前端"查看文档原内容"）
 		}
@@ -736,10 +872,11 @@ func (s *IngestionService) assembleChunks(ctx context.Context, task *model.Inges
 		chunks = append(chunks, ch)
 		// 独立 image chunk：图自身也可被检索命中（内容型查询）；父 chunk 关联落库后回填
 		if imgURL != "" {
+			imgCaption := rewriteContentImage(q.Stem, q.ImageURL, imgURL)
 			chunks = append(chunks, model.KnowledgeChunk{
-				KbID: task.KbID, Seq: seq, ContentText: q.Stem, Source: "mineru",
+				KbID: task.KbID, Seq: seq, ContentText: imgCaption, Source: "mineru",
 				FileName: task.FileName, ContentType: "image",
-				ImageURL: imgURL, Caption: q.Stem, OSSUrl: task.OSSUrl,
+				ImageURL: imgURL, Caption: imgCaption, OSSUrl: task.OSSUrl,
 			})
 			seq++
 		}
@@ -754,7 +891,7 @@ func (s *IngestionService) assembleChunks(ctx context.Context, task *model.Inges
 		if err != nil {
 			s.logger.Warn("migrate image failed", zap.String("img", kp.ImageURL), zap.Error(err))
 		}
-		content := kp.Name + "：" + kp.Content
+		content := rewriteContentImage(kp.Name+"："+kp.Content, kp.ImageURL, imgURL)
 		ch := model.KnowledgeChunk{
 			KbID: task.KbID, Seq: seq, ContentText: content, Source: "mineru",
 			FileName: task.FileName, ContentType: "knowledge", ImageURL: imgURL,
@@ -763,10 +900,11 @@ func (s *IngestionService) assembleChunks(ctx context.Context, task *model.Inges
 		seq++
 		chunks = append(chunks, ch)
 		if imgURL != "" {
+			kpCaption := rewriteContentImage(kp.Name, kp.ImageURL, imgURL)
 			chunks = append(chunks, model.KnowledgeChunk{
-				KbID: task.KbID, Seq: seq, ContentText: kp.Name, Source: "mineru",
+				KbID: task.KbID, Seq: seq, ContentText: kpCaption, Source: "mineru",
 				FileName: task.FileName, ContentType: "image",
-				ImageURL: imgURL, Caption: kp.Name, OSSUrl: task.OSSUrl,
+				ImageURL: imgURL, Caption: kpCaption, OSSUrl: task.OSSUrl,
 			})
 			seq++
 		}

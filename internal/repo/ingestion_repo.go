@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"gexue/internal/model"
@@ -70,13 +71,80 @@ func (r *KnowledgeRepo) ListAllIngestionTasks(ctx context.Context, limit int) ([
 	}
 	var out []model.AdminIngestionTask
 	err := r.db.WithContext(ctx).Model(&model.IngestionTask{}).
-		Select("ingestion_tasks.id, ingestion_tasks.user_id, ingestion_tasks.kb_id, ingestion_tasks.file_name, ingestion_tasks.oss_url, ingestion_tasks.status, ingestion_tasks.error_msg, ingestion_tasks.detail, ingestion_tasks.started_at, ingestion_tasks.finished_at, ingestion_tasks.created_at, ingestion_tasks.updated_at, knowledge_bases.name AS kb_name, users.phone AS user_phone").
+		Select("ingestion_tasks.id, ingestion_tasks.user_id, ingestion_tasks.kb_id, ingestion_tasks.file_name, ingestion_tasks.oss_url, ingestion_tasks.status, ingestion_tasks.error_msg, ingestion_tasks.detail, ingestion_tasks.qa_result, ingestion_tasks.started_at, ingestion_tasks.finished_at, ingestion_tasks.created_at, ingestion_tasks.updated_at, knowledge_bases.name AS kb_name, users.phone AS user_phone").
 		Joins("LEFT JOIN knowledge_bases ON knowledge_bases.id = ingestion_tasks.kb_id").
 		Joins("LEFT JOIN users ON users.id = ingestion_tasks.user_id").
 		Order("ingestion_tasks.id DESC").
 		Limit(limit).
 		Scan(&out).Error
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	// 把 qa_result 压成紧凑摘要供列表展示，不把大字段带回前端
+	for i := range out {
+		out[i].QaSummary = buildQaSummary(out[i].QaResult)
+		out[i].QaResult = ""
+	}
+	return out, nil
+}
+
+// qaSummary 质检摘要（列表列展示）。
+type qaSummary struct {
+	Coverage         float64 `json:"coverage"`
+	EmptyExtraction  bool    `json:"empty_extraction"`          // 拆题未产出任何题目/知识点
+	MissingQuestions int     `json:"missing_questions"`         // 漏拆题目数
+	MissingKps       int     `json:"missing_knowledge_points"`  // 漏拆知识点数
+	ContentErrors    int     `json:"content_errors"`            // 内容错误/幻觉数
+	VisualFail       int     `json:"visual_fail"`               // 视觉复核未过页数
+}
+
+// buildQaSummary 容错解析 qa_result（兼容旧 string[] 漏项）生成紧凑摘要。
+func buildQaSummary(qaResult string) string {
+	var raw map[string]json.RawMessage
+	if qaResult == "" || json.Unmarshal([]byte(qaResult), &raw) != nil {
+		return ""
+	}
+	sum := qaSummary{}
+	if v, ok := raw["coverage"]; ok {
+		_ = json.Unmarshal(v, &sum.Coverage)
+	}
+	if v, ok := raw["empty_extraction"]; ok {
+		_ = json.Unmarshal(v, &sum.EmptyExtraction)
+	}
+	countItems := func(key string) int {
+		v, ok := raw[key]
+		if !ok {
+			return 0
+		}
+		var arr []json.RawMessage
+		if json.Unmarshal(v, &arr) == nil {
+			return len(arr)
+		}
+		return 0
+	}
+	sum.MissingQuestions = countItems("missing_questions")
+	sum.MissingKps = countItems("missing_knowledge_points")
+	sum.ContentErrors = countItems("content_errors")
+	if v, ok := raw["visual_checks"]; ok {
+		var vc []struct {
+			Pass bool `json:"pass"`
+		}
+		if json.Unmarshal(v, &vc) == nil {
+			for _, c := range vc {
+				if !c.Pass {
+					sum.VisualFail++
+				}
+			}
+		}
+	}
+	if sum.Coverage == 0 && sum.MissingQuestions == 0 && sum.MissingKps == 0 && sum.ContentErrors == 0 && sum.VisualFail == 0 {
+		return "" // 无质检信号，不渲染列
+	}
+	b, err := json.Marshal(sum)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // UpdateIngestionQa 更新质检报告（qa_result）。

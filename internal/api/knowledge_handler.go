@@ -95,9 +95,10 @@ func checkPdfToolsAvailability() {
 
 // KnowledgeHandler 知识库：创建 / 列表 / 删除 / 文件上传 / 检索
 type KnowledgeHandler struct {
-	svc    *service.KnowledgeService
-	ingest *service.IngestionService                        // 异步入库流水线（可为 nil：退回同步 CreateChunksFromFile）
-	upload func(objectKey, filePath string) (string, error) // 原始文件传 OSS（供 MinerU 用公网 URL）
+	svc     *service.KnowledgeService
+	ingest  *service.IngestionService                        // 异步入库流水线（可为 nil：退回同步 CreateChunksFromFile）
+	monitor *service.RetrievalMonitor                        // 检索监控（日志 + 评测）
+	upload  func(objectKey, filePath string) (string, error) // 原始文件传 OSS（供 MinerU 用公网 URL）
 }
 
 func NewKnowledgeHandler(svc *service.KnowledgeService, ingest *service.IngestionService) *KnowledgeHandler {
@@ -107,6 +108,11 @@ func NewKnowledgeHandler(svc *service.KnowledgeService, ingest *service.Ingestio
 // SetOSSUpload 注入原始文件传 OSS 函数（异步入库需要公网 URL 给 MinerU）。
 func (h *KnowledgeHandler) SetOSSUpload(fn func(objectKey, filePath string) (string, error)) {
 	h.upload = fn
+}
+
+// SetRetrievalMonitor 注入检索监控（日志 + 评测）。
+func (h *KnowledgeHandler) SetRetrievalMonitor(m *service.RetrievalMonitor) {
+	h.monitor = m
 }
 
 // IngestionTask 入库任务进度（前端轮询）。
@@ -182,6 +188,225 @@ func (h *KnowledgeHandler) AdminIngestionTask(c *gin.Context) {
 		return
 	}
 	resp.OK(c, task)
+}
+
+// AdminRepairIngestionTask 后台触发"重跑补拆"：把质检残余漏项补拆追加入库。
+// POST /api/admin/ingestion-tasks/:taskId/repair
+func (h *KnowledgeHandler) AdminRepairIngestionTask(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	taskID, err := strconv.ParseUint(c.Param("taskId"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid task id")
+		return
+	}
+	report, added, err := h.ingest.RepairResidual(c.Request.Context(), uint(taskID))
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"added": added, "qa": report})
+}
+
+// AdminAddTaskChunk 后台人工补录：把缺失内容作为 chunk 写入知识库。
+// POST /api/admin/ingestion-tasks/:taskId/chunks
+func (h *KnowledgeHandler) AdminAddTaskChunk(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	taskID, err := strconv.ParseUint(c.Param("taskId"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid task id")
+		return
+	}
+	var in service.ManualChunkInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	id, err := h.ingest.AddManualChunk(c.Request.Context(), uint(taskID), in)
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"id": id})
+}
+
+// AdminDeleteChunk 后台删除单个 chunk（如质检发现的幻觉内容）。
+// DELETE /api/admin/chunks/:id
+func (h *KnowledgeHandler) AdminDeleteChunk(c *gin.Context) {
+	if h.ingest == nil {
+		resp.Fail(c, resp.CodeInternal, "ingestion not enabled")
+		return
+	}
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid chunk id")
+		return
+	}
+	if err := h.ingest.DeleteManualChunk(c.Request.Context(), uint(id)); err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"ok": true})
+}
+
+// ---- 检索监控（admin） ----
+
+// AdminRetrievalLogs 检索日志列表（含各阶段分数）。
+// GET /api/admin/retrieval-logs?kb_id=&q=&limit=
+func (h *KnowledgeHandler) AdminRetrievalLogs(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	kbID, _ := strconv.ParseUint(c.Query("kb_id"), 10, 64)
+	q := c.Query("q")
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	logs, err := h.monitor.ListLogs(c.Request.Context(), uint(kbID), q, limit)
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	if logs == nil {
+		logs = []model.RetrievalLog{}
+	}
+	resp.OK(c, gin.H{"logs": logs})
+}
+
+// AdminEvalCases 评测集列表。
+// GET /api/admin/retrieval-eval/cases?kb_id=
+func (h *KnowledgeHandler) AdminEvalCases(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	kbID, _ := strconv.ParseUint(c.Query("kb_id"), 10, 64)
+	cases, err := h.monitor.ListCases(c.Request.Context(), uint(kbID))
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	if cases == nil {
+		cases = []model.RetrievalEvalCase{}
+	}
+	resp.OK(c, gin.H{"cases": cases})
+}
+
+// AdminCreateEvalCase 新增评测 case。
+// POST /api/admin/retrieval-eval/cases  {"kb_id","query","relevant_chunk_ids":[...]}
+func (h *KnowledgeHandler) AdminCreateEvalCase(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	var in struct {
+		KbID     uint   `json:"kb_id"`
+		Query    string `json:"query"`
+		Relevant []uint `json:"relevant_chunk_ids"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if in.Query == "" || len(in.Relevant) == 0 {
+		resp.Fail(c, resp.CodeBadRequest, "query 与 relevant_chunk_ids 必填")
+		return
+	}
+	if err := h.monitor.CreateCase(c.Request.Context(), in.KbID, in.Query, in.Relevant); err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"ok": true})
+}
+
+// AdminDeleteEvalCase 删除评测 case。
+// DELETE /api/admin/retrieval-eval/cases/:id
+func (h *KnowledgeHandler) AdminDeleteEvalCase(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid case id")
+		return
+	}
+	if err := h.monitor.DeleteCase(c.Request.Context(), uint(id)); err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"ok": true})
+}
+
+// AdminRunEval 触发评测（用当前登录用户做知识库归属校验）。
+// POST /api/admin/retrieval-eval/run  {"kb_id","k","top_k"}
+func (h *KnowledgeHandler) AdminRunEval(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	var in struct {
+		KbID uint `json:"kb_id"`
+		K    int  `json:"k"`
+		TopK int  `json:"top_k"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	run, err := h.monitor.RunEval(c.Request.Context(), c.GetUint("user_id"), in.KbID, in.K, in.TopK)
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	resp.OK(c, run)
+}
+
+// AdminEvalRuns 历次评测运行（趋势）。
+// GET /api/admin/retrieval-eval/runs?kb_id=&limit=
+func (h *KnowledgeHandler) AdminEvalRuns(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	kbID, _ := strconv.ParseUint(c.Query("kb_id"), 10, 64)
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	runs, err := h.monitor.ListRuns(c.Request.Context(), uint(kbID), limit)
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	if runs == nil {
+		runs = []model.RetrievalEvalRun{}
+	}
+	resp.OK(c, gin.H{"runs": runs})
+}
+
+// AdminEvalRunResults 单次运行逐 case 指标。
+// GET /api/admin/retrieval-eval/runs/:id
+func (h *KnowledgeHandler) AdminEvalRunResults(c *gin.Context) {
+	if h.monitor == nil {
+		resp.Fail(c, resp.CodeInternal, "retrieval monitor not enabled")
+		return
+	}
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		resp.Fail(c, resp.CodeBadRequest, "invalid run id")
+		return
+	}
+	results, err := h.monitor.GetRunResults(c.Request.Context(), uint(id))
+	if err != nil {
+		handleErr(c, err)
+		return
+	}
+	if results == nil {
+		results = []model.RetrievalEvalResult{}
+	}
+	resp.OK(c, gin.H{"results": results})
 }
 
 // Meta 年级+学科元数据（建库下拉用）
