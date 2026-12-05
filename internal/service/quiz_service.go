@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/google/uuid"
+
 	"gexue/internal/agent"
 	"gexue/internal/model"
 	"gexue/internal/pkg/oss"
@@ -149,7 +151,9 @@ func (s *QuizService) ChatStream(ctx context.Context, userID, sessionID uint, me
 	}
 	// 一轮对话 = 用户提问 + AI 回答（共享 turn_id）
 	turnID := s.nextTurnID(ctx, sessionID)
-	turn := model.ChatTurn{SessionID: sessionID, TurnID: turnID, Role: "user", Content: message}
+	// 链路追踪 ID：一次对话一条 UUID，user/assistant 行共享，并注入 CozeLoop 根 span 的 trace_id tag
+	traceID := uuid.NewString()
+	turn := model.ChatTurn{SessionID: sessionID, TurnID: turnID, Role: "user", Content: message, TraceID: traceID}
 	if err := s.repo.AddTurns(ctx, []model.ChatTurn{turn}); err != nil {
 		return nil, err
 	}
@@ -158,6 +162,7 @@ func (s *QuizService) ChatStream(ctx context.Context, userID, sessionID uint, me
 		SessionID: sessionID,
 		Message:   message,
 		TurnID:    turnID,
+		TraceID:   traceID,
 	})
 }
 

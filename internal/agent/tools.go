@@ -12,6 +12,7 @@ import (
 
 	"gexue/internal/model"
 	"gexue/internal/repo"
+	"gexue/internal/retrieval"
 )
 
 // 工具参数结构（JSON 反序列化；字段缺失为零值，处理器据此兜底）。
@@ -47,7 +48,7 @@ type toolGetQuestionArgs struct{}
 type toolSaveQuestionsArgs struct {
 	KnowledgePoint string        `json:"knowledge_point" jsonschema:"description=the knowledge point"`
 	Difficulty     int           `json:"difficulty,omitempty" jsonschema:"description=difficulty 1-5"`
-	QType          string        `json:"qtype,omitempty" jsonschema:"description=question type,enum=select,enum=fill,enum=apply,enum=mixed"`
+	QType          string        `json:"qtype,omitempty" jsonschema:"description=question type (pick the one matching the subject and the actual question format),enum=select,enum=fill,enum=apply,enum=mixed,enum=calc,enum=judge,enum=match,enum=geometry,enum=unit,enum=pattern,enum=dictation,enum=correct,enum=transform,enum=reading,enum=recite,enum=essay,enum=listen,enum=arrange,enum=read,enum=translate,enum=write"`
 	Questions      []llmQuestion `json:"questions" jsonschema:"description=the questions you generated to save and show"`
 }
 
@@ -63,7 +64,7 @@ type toolSaveFollowupArgs struct {
 	Content    string `json:"content" jsonschema:"description=the guidance content you wrote"`
 	Mode       string `json:"mode,omitempty" jsonschema:"description=guidance mode,enum=hint,enum=extend,enum=drill"`
 	Difficulty int    `json:"difficulty,omitempty" jsonschema:"description=target difficulty 1-5"`
-	QType      string `json:"qtype,omitempty" jsonschema:"description=target question type,enum=select,enum=fill,enum=apply,enum=mixed"`
+	QType      string `json:"qtype,omitempty" jsonschema:"description=target question type,enum=select,enum=fill,enum=apply,enum=mixed,enum=calc,enum=judge,enum=match,enum=geometry,enum=unit,enum=pattern,enum=dictation,enum=correct,enum=transform,enum=reading,enum=recite,enum=essay,enum=listen,enum=arrange,enum=read,enum=translate,enum=write"`
 }
 
 // toolSaveSolutionArgs save_solution 参数。
@@ -123,7 +124,7 @@ func (a *Agent) toolSearchKb(ctx context.Context, c *Ctx, argsJSON string) strin
 	}
 	chunks, err := a.embSearch(ctx, c, kp, topK)
 	if err != nil {
-		c.tk.log.Warn("search kb failed", zap.Error(err))
+		c.log().Warn("search kb failed", zap.Error(err))
 		return "检索失败：" + err.Error()
 	}
 	c.retrievedChunks = chunks
@@ -152,7 +153,7 @@ func (a *Agent) toolGetQuestion(ctx context.Context, c *Ctx, _ string) string {
 		if errors.Is(err, repo.ErrNotFound) {
 			return "刚才那道题找不到了，请向学生说我们重新来一道。"
 		}
-		c.tk.log.Warn("get question failed", zap.Error(err))
+		c.log().Warn("get question failed", zap.Error(err))
 		return "获取当前题目失败。"
 	}
 	return fmt.Sprintf("当前题目：\n题干：%s\n题型：%s\n标准答案：%s", q.Stem, q.QType, q.Answer)
@@ -201,7 +202,7 @@ func (a *Agent) toolSaveQuestions(ctx context.Context, c *Ctx, argsJSON string) 
 			q.Difficulty = diff
 		}
 		if err := c.tk.repo.CreateQuestion(ctx, q); err != nil {
-			c.tk.log.Warn("create question failed", zap.Error(err))
+			c.log().Warn("create question failed", zap.Error(err))
 			return "题目保存失败，请重试。"
 		}
 		views = append(views, QuestionView{
@@ -246,7 +247,7 @@ func (a *Agent) toolSaveGrade(ctx context.Context, c *Ctx, argsJSON string) stri
 		if errors.Is(err, repo.ErrNotFound) {
 			return "刚才那道题找不到了，请向学生说重新来一道。"
 		}
-		c.tk.log.Warn("get question for grade failed", zap.Error(err))
+		c.log().Warn("get question for grade failed", zap.Error(err))
 		return "获取当前题目失败。"
 	}
 
@@ -257,8 +258,8 @@ func (a *Agent) toolSaveGrade(ctx context.Context, c *Ctx, argsJSON string) stri
 	isCorrect := args.IsCorrect
 	analysis := args.Analysis
 
-	// 客观题（选择/填空）用规则判分覆盖，避免 LLM 误判大小写/空白等
-	if q.QType == model.QTypeSelect || q.QType == model.QTypeFill {
+	// 客观题（选择/填空/判断）用规则判分覆盖，避免 LLM 误判大小写/空白等
+	if q.QType == model.QTypeSelect || q.QType == model.QTypeFill || q.QType == model.QTypeJudge {
 		isCorrect = ruleCheck(q, studentAnswer)
 		if analysis == "" {
 			analysis = q.Analysis
@@ -276,7 +277,7 @@ func (a *Agent) toolSaveGrade(ctx context.Context, c *Ctx, argsJSON string) stri
 		IsCorrect:  isCorrect,
 	}
 	if err := c.tk.repo.CreateAnswer(ctx, rec); err != nil {
-		c.tk.log.Warn("create answer record failed", zap.Error(err))
+		c.log().Warn("create answer record failed", zap.Error(err))
 		return "作答记录保存失败，请重试。"
 	}
 
@@ -416,7 +417,7 @@ func (a *Agent) toolSaveSolution(ctx context.Context, c *Ctx, argsJSON string) s
 func (a *Agent) toolGetSessionStats(ctx context.Context, c *Ctx, _ string) string {
 	answers, err := c.tk.repo.ListAnswers(ctx, c.Session.ID)
 	if err != nil {
-		c.tk.log.Warn("list answers for stats failed", zap.Error(err))
+		c.log().Warn("list answers for stats failed", zap.Error(err))
 		return "无法读取作答记录。"
 	}
 	total := len(answers)
@@ -432,7 +433,7 @@ func (a *Agent) toolGetSessionStats(ctx context.Context, c *Ctx, _ string) strin
 	}
 	kpNames, err := a.pointNames(ctx, c)
 	if err != nil {
-		c.tk.log.Warn("list points for stats failed", zap.Error(err))
+		c.log().Warn("list points for stats failed", zap.Error(err))
 	}
 	return fmt.Sprintf("本次数据：总题数 %d，答对 %d，正确率 %d%%。知识库知识点：%s。请据此撰写总结并推荐下一知识点。",
 		total, correct, rate, strings.Join(kpNames, "、"))
@@ -503,9 +504,11 @@ type chunkView struct {
 
 // embSearchRaw 库内检索：已注入 retriever 时走双路召回（向量 + BM25）→ RRF → rerank；
 // 未注入则回退为旧单路向量检索（HNSW + 余弦）。领域依赖从 c.tk 读取。
+// query 为 LLM 改写后的检索词，检索监控需一并记录用户原始输入（c.In.Message）以便对照。
 func (a *Agent) embSearchRaw(ctx context.Context, c *Ctx, query string, topK int) ([]model.KnowledgeChunk, error) {
 	if c.tk.retriever != nil {
-		return c.tk.retriever.Search(ctx, c.In.UserID, c.KB.ID, query, topK)
+		return c.tk.retriever.Search(ctx, c.In.UserID, c.KB.ID, query, topK,
+			retrieval.WithUserQuery(c.In.Message))
 	}
 	if c.tk.emb == nil {
 		return nil, fmt.Errorf("embedder not configured")

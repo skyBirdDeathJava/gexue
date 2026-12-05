@@ -124,6 +124,63 @@ CREATE TABLE qa_lessons (
 );
 CREATE INDEX idx_qa_lessons_subject ON qa_lessons(subject);
 
+-- 检索监控：每次检索日志（含各阶段分数）
+CREATE TABLE retrieval_logs (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    kb_id INTEGER NOT NULL,
+    query VARCHAR(512) NOT NULL,         -- 实际检索词（Agent 路径为 LLM 改写后的知识点）
+    user_query VARCHAR(512) NOT NULL DEFAULT '',   -- 用户原始输入（Agent 路径为用户原话）
+    top_k INTEGER DEFAULT 5,
+    vec_count INTEGER DEFAULT 0,
+    kw_count INTEGER DEFAULT 0,
+    fused_count INTEGER DEFAULT 0,
+    latency_ms BIGINT DEFAULT 0,
+    hits TEXT DEFAULT '',                 -- []RetrievalHit JSON
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_retrieval_logs_kb_id ON retrieval_logs(kb_id);
+
+-- 迁移：既有库补 user_query 列（幂等，新库已含此列则跳过）
+ALTER TABLE retrieval_logs ADD COLUMN IF NOT EXISTS user_query VARCHAR(512) NOT NULL DEFAULT '';
+
+-- 检索评测集（query + 相关 chunk id）
+CREATE TABLE retrieval_eval_cases (
+    id SERIAL PRIMARY KEY,
+    kb_id INTEGER NOT NULL,
+    query VARCHAR(512) NOT NULL,
+    relevant TEXT DEFAULT '',             -- []uint JSON
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_retrieval_eval_cases_kb_id ON retrieval_eval_cases(kb_id);
+
+-- 评测运行（汇总指标）
+CREATE TABLE retrieval_eval_runs (
+    id SERIAL PRIMARY KEY,
+    kb_id INTEGER NOT NULL,
+    k INTEGER DEFAULT 5,
+    top_k INTEGER DEFAULT 5,
+    avg_precision DOUBLE PRECISION DEFAULT 0,
+    avg_recall DOUBLE PRECISION DEFAULT 0,
+    avg_mrr DOUBLE PRECISION DEFAULT 0,
+    avg_ndcg DOUBLE PRECISION DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 单 case 指标
+CREATE TABLE retrieval_eval_results (
+    id SERIAL PRIMARY KEY,
+    run_id INTEGER NOT NULL,
+    case_id INTEGER NOT NULL,
+    query VARCHAR(512) NOT NULL,
+    precision_at_k DOUBLE PRECISION DEFAULT 0,
+    recall_at_k DOUBLE PRECISION DEFAULT 0,
+    mrr DOUBLE PRECISION DEFAULT 0,
+    ndcg DOUBLE PRECISION DEFAULT 0,
+    retrieved_count INTEGER DEFAULT 0
+);
+CREATE INDEX idx_retrieval_eval_results_run_id ON retrieval_eval_results(run_id);
+
 -- 创建 HNSW 索引用于向量搜索
 CREATE INDEX idx_knowledge_chunks_content_vec_hnsw
 ON knowledge_chunks USING hnsw (content_vec vector_cosine_ops);
@@ -194,6 +251,8 @@ CREATE TABLE chat_turns (
     tool_calls JSONB,
     tool_results JSONB,
     frames JSONB,
+    tokens_used INTEGER NOT NULL DEFAULT 0,    -- 该轮模型调用消耗的 token（assistant 行累计）
+    trace_id VARCHAR(64) NOT NULL DEFAULT '',  -- 一轮对话的链路追踪 ID（对应 CozeLoop 仪表盘）
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

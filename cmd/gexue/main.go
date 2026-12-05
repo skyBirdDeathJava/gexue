@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"gexue/internal/config"
 	"gexue/internal/embedding"
 	"gexue/internal/model"
+	"gexue/internal/observability"
 	"gexue/internal/pkg/mineru"
 	"gexue/internal/pkg/oss"
 	"gexue/internal/pkg/sms"
@@ -46,6 +49,14 @@ func main() {
 
 	logger := initLogger(cfg)
 	defer logger.Sync()
+
+	// ---- 可观测（CozeLoop）：config.Load 之后、任何 Agent 执行之前注册全局 Callback ----
+	// 默认关闭（cozeloop.enabled=false）时零开销；启用失败仅降级为不追踪，不阻塞服务启动。
+	if closeFn, initErr := observability.Init(context.Background(), cfg, logger); initErr != nil {
+		logger.Warn("init cozeloop observability failed, tracing disabled", zap.Error(initErr))
+	} else if closeFn != nil {
+		defer closeFn()
+	}
 
 	db := initDB(cfg, logger)
 
@@ -94,7 +105,6 @@ func main() {
 	// 双路召回检索编排：向量 + BM25 → RRF 融合 → rerank 精排
 	retriever := retrieval.NewRetriever(kbRepo, emb, reranker, logger,
 		retrieval.WithRerankTopN(cfg.Rerank.TopN))
-
 	kbSvc := service.NewKnowledgeService(kbRepo, emb, cfg.Chunk.MaxChunk, cfg.Chunk.Overlap)
 	kbSvc.SetRetriever(retriever)
 
@@ -122,8 +132,13 @@ func main() {
 			logger.Warn("init oss uploader failed", zap.Error(err))
 		} else {
 			ossUploadFn = func(objectKey, filePath string) (string, error) {
-				ossKey := oss.GenerateObjectKey(0, objectKey)
-				return ossUploader.Upload(ossKey, filePath)
+				// 结构化 key（kb/<kbID>/<hash>、ingest-fallback/、ingest-qa/）直接透传，
+				// 保证入库图片按 kb 分组存储、hash 天然唯一；
+				// 原始文件上传（documents/ 或裸文件名）用 GenerateObjectKey 补时间戳防撞名。
+				if strings.HasPrefix(objectKey, "kb/") || strings.HasPrefix(objectKey, "ingest-") {
+					return ossUploader.Upload(objectKey, filePath)
+				}
+				return ossUploader.Upload(oss.GenerateObjectKey(0, objectKey), filePath)
 			}
 			kbSvc.SetOSSUpload(ossUploadFn)
 			logger.Info("oss uploader initialized")
@@ -138,6 +153,8 @@ func main() {
 
 	kbHandler := api.NewKnowledgeHandler(kbSvc, ingestSvc)
 	kbHandler.SetOSSUpload(ossUploadFn)
+	// 检索监控（日志 + 评测）
+	kbHandler.SetRetrievalMonitor(service.NewRetrievalMonitor(kbRepo, retriever, logger))
 
 	// ---- 模拟测试 Agent ----
 	quizRepo := repo.NewQuizRepo(db)
@@ -151,6 +168,9 @@ func main() {
 	if err != nil {
 		logger.Fatal("init agent failed", zap.Error(err))
 	}
+	// ---- Agent 自定义平台（admin CRUD + 缓存失效） ----
+	agentAdmin := service.NewAgentAdmin(agentRepo, quizAgent, logger)
+	agentHandler := api.NewAgentHandler(agentAdmin)
 
 	// 模拟测试服务（注入 OSS 上传器，如果已配置）
 	var ossUploader *oss.Uploader
@@ -180,6 +200,7 @@ func main() {
 		Auth:      authHandler,
 		Knowledge: kbHandler,
 		Quiz:      quizHandler,
+		Agent:     agentHandler,
 		JWTSecret: cfg.Auth.JWTSecret,
 	})
 
@@ -193,29 +214,23 @@ func main() {
 // initLogger 构建 zap 日志：控制台 + 按日期滚动的文件双写。
 // 文件：logs/gexue_YYYY-MM-DD.log，跨天自动切新文件；debug 级走人读格式，否则 JSON。
 func initLogger(cfg *config.Config) *zap.Logger {
-	var encoder zapcore.Encoder
-	var level zapcore.Level
+	level := zapcore.InfoLevel
 	if cfg.Log.Level == "debug" {
-		encoder = zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig())
 		level = zapcore.DebugLevel
-	} else {
-		encoder = zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
-		level = zapcore.InfoLevel
 	}
-
+	// stderr：console 可读（给人看）；文件：JSON（一行一对象，供 Alloy 用 json 解析器提取 trace_id 等字段）
 	dir := "logs"
 	_ = os.MkdirAll(dir, 0o755)
-	syncer := zapcore.NewMultiWriteSyncer(zapcore.AddSync(os.Stderr), newDateFileWriter(dir))
-
-	core := zapcore.NewCore(encoder, syncer, level)
-	return zap.New(core, zap.AddCaller())
+	consoleCore := zapcore.NewCore(zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()), zapcore.AddSync(os.Stderr), level)
+	jsonCore := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), newDateFileWriter(dir), level)
+	return zap.New(zapcore.NewTee(consoleCore, jsonCore), zap.AddCaller())
 }
 
 // dateFileWriter 按日期滚动的文件写入器：文件名 gexue_YYYY-MM-DD.log，跨天自动切新文件。
 type dateFileWriter struct {
 	mu  sync.Mutex
 	dir string
-	cur string   // 当前日期 key（YYYY-MM-DD）
+	cur string // 当前日期 key（YYYY-MM-DD）
 	f   *os.File
 }
 

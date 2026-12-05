@@ -136,7 +136,7 @@ func (a *Agent) persist(ctx context.Context, c *Ctx) {
 	}
 	sess, err := c.tk.repo.GetSession(ctx, c.In.UserID, c.Session.ID)
 	if err != nil {
-		c.tk.log.Warn("reload session for persist failed", zap.Error(err))
+		c.log().Warn("reload session for persist failed", zap.Error(err))
 	} else {
 		changed := false
 		if c.State != "" && c.State != sess.State {
@@ -150,7 +150,7 @@ func (a *Agent) persist(ctx context.Context, c *Ctx) {
 		}
 		if changed {
 			if err := c.tk.repo.UpdateSession(ctx, sess); err != nil {
-				c.tk.log.Warn("persist session state failed", zap.Error(err))
+				c.log().Warn("persist session state failed", zap.Error(err))
 			}
 		}
 	}
@@ -165,13 +165,15 @@ func (a *Agent) persist(ctx context.Context, c *Ctx) {
 
 	// 即使无文本也要记录工具调用日志
 	turn := model.ChatTurn{
-		SessionID: c.Session.ID,
-		TurnID:    c.In.TurnID, // 一轮对话 id：与用户消息共享
-		Role:      "assistant",
-		Content:   strings.Join(texts, "\n"),
-		Intent:    c.AgentIntent,
+		SessionID:   c.Session.ID,
+		TurnID:      c.In.TurnID, // 一轮对话 id：与用户消息共享
+		Role:        "assistant",
+		Content:     strings.Join(texts, "\n"),
+		Intent:      c.AgentIntent,
 		ToolResults: nil,
 		Frames:      nil,
+		TraceID:     c.TraceID,     // 与 user 行共享的链路追踪 ID
+		TokensUsed:  c.UsageTokens, // 本轮所有模型调用消耗的 token 累计
 	}
 
 	// 记录工具调用信息
@@ -192,6 +194,6 @@ func (a *Agent) persist(ctx context.Context, c *Ctx) {
 
 	turns := []model.ChatTurn{turn}
 	if err := c.tk.repo.AddTurns(ctx, turns); err != nil {
-		c.tk.log.Warn("persist assistant turns failed", zap.Error(err))
+		c.log().Warn("persist assistant turns failed", zap.Error(err))
 	}
 }

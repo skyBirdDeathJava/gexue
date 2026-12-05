@@ -45,6 +45,16 @@ func cFromCtx(ctx context.Context) *Ctx {
 	return c
 }
 
+// requestLogger 优先返回请求级 logger（带 trace_id，供日志可视化按 trace_id 检索）；无请求上下文时回退共享 logger。
+func requestLogger(c *Ctx, fallback *zap.Logger) *zap.Logger {
+	if c != nil {
+		if lg := c.log(); lg != nil {
+			return lg
+		}
+	}
+	return fallback
+}
+
 // toolDef 工具定义：Info（供大模型）+ handler（现有 5 个工具实现，签名不变）。
 type toolDef struct {
 	info *schema.ToolInfo
@@ -63,9 +73,9 @@ func (t *toolAdapter) Info(context.Context) (*schema.ToolInfo, error) { return t
 
 func (t *toolAdapter) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
 	c := cFromCtx(ctx)
-	// 诊断：无条件记录 ADK 是否真的调到了工具（不受 Ctx 是否为 nil 影响）
-	if t.log != nil {
-		t.log.Warn("tool invoked", zap.String("tool", t.info.Name), zap.String("args", truncateTrace(argsJSON, 120)))
+	// 诊断：无条件记录 ADK 是否真的调到了工具（请求级带 trace_id，Ctx 为 nil 时回退共享 logger）
+	if lg := requestLogger(c, t.log); lg != nil {
+		lg.Warn("tool invoked", zap.String("tool", t.info.Name), zap.String("args", truncateTrace(argsJSON, 120)))
 	}
 	result := t.run(ctx, c, argsJSON)
 	// 工具级 trace：记录专家内部每次原子工具调用（名/参数/结果），随 persist 落库到 tool_calls/tool_results
@@ -135,6 +145,21 @@ type agentRegistry struct {
 	cache     map[agentScope]adk.Agent
 	mu        sync.Mutex
 	log       *zap.Logger // 诊断
+}
+
+// Invalidate 使某学科+年级的 agent 树缓存失效（平台改配置后调用，下次会话重建）。
+func (r *agentRegistry) Invalidate(subjectID, gradeID uint) {
+	key := agentScope{subjectID: subjectID, gradeID: gradeID}
+	r.mu.Lock()
+	delete(r.cache, key)
+	r.mu.Unlock()
+}
+
+// InvalidateAll 清空全部缓存。
+func (r *agentRegistry) InvalidateAll() {
+	r.mu.Lock()
+	clear(r.cache)
+	r.mu.Unlock()
 }
 
 // resolve 返回某学科+年级的路由 agent（懒构建 + 缓存）；scope 未配置（无路由行）时返回 (nil, nil)。
@@ -283,7 +308,7 @@ func (a *Agent) streamRouter(ctx context.Context, c *Ctx, router adk.Agent, msgs
 			break
 		}
 		if ev.Err != nil {
-			c.tk.log.Warn("router stream event error", zap.Error(ev.Err))
+			c.log().Warn("router stream event error", zap.Error(ev.Err))
 			continue
 		}
 		if ev.Output == nil || ev.Output.MessageOutput == nil {
@@ -294,7 +319,7 @@ func (a *Agent) streamRouter(ctx context.Context, c *Ctx, router adk.Agent, msgs
 			// 诊断：记录专家子 agent 的工具事件（确认工具是否真的执行 + 结果）
 			if ev.AgentName != routerName && c.tk != nil && c.tk.log != nil {
 				if content, _ := mv.GetMessage(); content != nil {
-					c.tk.log.Warn("expert tool event",
+					c.log().Warn("expert tool event",
 						zap.String("agent", ev.AgentName),
 						zap.String("tool", mv.ToolName),
 						zap.String("result", truncateTrace(content.Content, 200)))
@@ -328,6 +353,10 @@ func (a *Agent) streamRouter(ctx context.Context, c *Ctx, router adk.Agent, msgs
 				if chunk == nil || chunk.Content == "" {
 					continue
 				}
+				// token 用量：流式最后一块常携带 ResponseMeta.Usage，逐块防御性累计
+				if chunk.ResponseMeta != nil && chunk.ResponseMeta.Usage != nil {
+					c.UsageTokens += chunk.ResponseMeta.Usage.TotalTokens
+				}
 				finalText.WriteString(chunk.Content)
 				//将流式文本信息写到out channel中，供前端实时渲染
 				if !a.pushDelta(ctx, out, chunk.Content) {
@@ -337,6 +366,10 @@ func (a *Agent) streamRouter(ctx context.Context, c *Ctx, router adk.Agent, msgs
 			//因为 ADK 的 react 流式组装对某些输出（工具调用、或一次性返回的文本）产出的就是完整 MessageVariant，不带 MessageStream。这个分支就是给它们兜底的 ——
 			//保证所有 assistant 文本（无论流式/完整）都被 finalText 累积 + 以 delta 推给前端。
 		} else if msg, err := mv.GetMessage(); err == nil && msg != nil {
+			// token 用量：完整消息携带 ResponseMeta.Usage（工具调用/一次性输出路径）
+			if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+				c.UsageTokens += msg.ResponseMeta.Usage.TotalTokens
+			}
 			if chunk := strings.TrimSpace(msg.Content); chunk != "" {
 				finalText.WriteString(chunk)
 				if !a.pushDelta(ctx, out, chunk) {

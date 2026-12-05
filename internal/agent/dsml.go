@@ -25,7 +25,8 @@ type dsmlAwareModel struct {
 }
 
 func (m *dsmlAwareModel) Generate(ctx context.Context, msgs []*schema.Message, opts ...einoModel.Option) (*schema.Message, error) {
-	logRequestMsgs(m.log, msgs) // 诊断：dump 发给模型的完整请求历史，排查 tool_calls/tool_result 是否配对
+	lg := requestLogger(cFromCtx(ctx), m.log)
+	logRequestMsgs(lg, msgs) // 诊断：dump 发给模型的完整请求历史，排查 tool_calls/tool_result 是否配对
 	msg, err := m.inner.Generate(ctx, msgs, opts...)
 	if err != nil {
 		return nil, err
@@ -33,21 +34,21 @@ func (m *dsmlAwareModel) Generate(ctx context.Context, msgs []*schema.Message, o
 	if msg == nil {
 		return msg, nil
 	}
-	if m.log != nil {
-		m.log.Warn("model generate raw",
+	if lg != nil {
+		lg.Warn("model generate raw",
 			zap.String("role", string(msg.Role)),
 			zap.Int("toolcalls", len(msg.ToolCalls)),
 			zap.String("content", truncateTrace(msg.Content, 200)))
 	}
 	if name, args, ok := parseDSMLToolCall(msg.Content); ok {
-		m.logDsmlConverted("generate", name, args)
+		m.logDsmlConverted(lg, "generate", name, args)
 		msg.Content = ""
 		msg.ToolCalls = []schema.ToolCall{dsmlToolCall(name, args)}
 		markAsToolCall(msg) // ADK 靠 finish_reason 判断工具调用，必须把 "stop" 改成 "tool_calls"
 	}
-	if m.log != nil {
+	if lg != nil {
 		dump, _ := json.Marshal(msg)
-		m.log.Warn("model generate after",
+		lg.Warn("model generate after",
 			zap.Int("toolcalls", len(msg.ToolCalls)),
 			zap.Int("content_len", len(msg.Content)),
 			zap.String("msg_json", string(dump)))
@@ -71,7 +72,7 @@ func (m *dsmlAwareModel) Stream(ctx context.Context, msgs []*schema.Message, opt
 		return nil, err
 	}
 	if isDSMLStart(first.Content) {
-		return m.bufferConvertStream(reader, first), nil
+		return m.bufferConvertStream(ctx, reader, first), nil
 	}
 
 	// 正常输出：透传 first + 后续（goroutine 喂 Pipe，保留流式）
@@ -115,7 +116,7 @@ func isDSMLStart(text string) bool {
 }
 
 // bufferConvertStream DSML 开头：缓冲全部并转成结构化 tool_calls（罕见兜底）。
-func (m *dsmlAwareModel) bufferConvertStream(reader *schema.StreamReader[*schema.Message], first *schema.Message) *schema.StreamReader[*schema.Message] {
+func (m *dsmlAwareModel) bufferConvertStream(ctx context.Context, reader *schema.StreamReader[*schema.Message], first *schema.Message) *schema.StreamReader[*schema.Message] {
 	defer reader.Close()
 	chunks := []*schema.Message{first}
 	var sb strings.Builder
@@ -134,7 +135,7 @@ func (m *dsmlAwareModel) bufferConvertStream(reader *schema.StreamReader[*schema
 		}
 	}
 	if name, args, ok := parseDSMLToolCall(sb.String()); ok {
-		m.logDsmlConverted("stream", name, args)
+		m.logDsmlConverted(requestLogger(cFromCtx(ctx), m.log), "stream", name, args)
 		converted := &schema.Message{
 			Role:      schema.Assistant,
 			ToolCalls: []schema.ToolCall{dsmlToolCall(name, args)},
@@ -145,9 +146,9 @@ func (m *dsmlAwareModel) bufferConvertStream(reader *schema.StreamReader[*schema
 	return schema.StreamReaderFromArray[*schema.Message](chunks)
 }
 
-func (m *dsmlAwareModel) logDsmlConverted(path, name, args string) {
-	if m.log != nil {
-		m.log.Warn("dsml converted to tool_calls", zap.String("path", path), zap.String("tool", name), zap.String("args", args))
+func (m *dsmlAwareModel) logDsmlConverted(lg *zap.Logger, path, name, args string) {
+	if lg != nil {
+		lg.Warn("dsml converted to tool_calls", zap.String("path", path), zap.String("tool", name), zap.String("args", args))
 	}
 }
 
@@ -256,8 +257,9 @@ func extractImageURL(content string) string {
 
 // parseDSMLToolCall 识别模型输出里的 DSML 工具调用块，返回 (工具名, 参数JSON, 是否命中)。
 // 支持两种形态：
-//   ① <dsml_tool_call>{"name":"search_kb","arguments":{"query":"..."}}</dsml_tool_call>
-//   ② <|DSML|calls>...<|DSML|invoke name="X"><|DSML|parameter name="p">v</|DSML|parameter>...</|DSML|invoke>
+//
+//	① <dsml_tool_call>{"name":"search_kb","arguments":{"query":"..."}}</dsml_tool_call>
+//	② <|DSML|calls>...<|DSML|invoke name="X"><|DSML|parameter name="p">v</|DSML|parameter>...</|DSML|invoke>
 func parseDSMLToolCall(text string) (name, argsJSON string, ok bool) {
 	text = normalizeDSMLDelim(text) // 全角 ｜/‖ → |，统一走 ASCII 正则
 	if m := dsmlToolCallRe.FindStringSubmatch(text); len(m) == 2 {

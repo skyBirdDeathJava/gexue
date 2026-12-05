@@ -15,12 +15,32 @@ const (
 	SessionStateFinished       = "finished"
 )
 
-// 出题题型
+// 出题题型（跨学科共享枚举，各学科用其子集，与拆题提示词保持一致；见 structureExtractionPrompt）
 const (
 	QTypeSelect = "select" // 选择题
-	QTypeFill   = "fill"   // 填空题
-	QTypeApply  = "apply"  // 应用题
-	QTypeMixed  = "mixed"  // 混合
+	QTypeFill   = "fill"   // 填空题/默写
+	QTypeApply  = "apply"  // 应用题/解决问题
+	QTypeMixed  = "mixed"  // 混合（默认兜底）
+	// 数学
+	QTypeCalc     = "calc"     // 计算（口算/竖式/脱式/简便运算）
+	QTypeJudge    = "judge"    // 判断题
+	QTypeMatch    = "match"    // 连线/搭配
+	QTypeGeometry = "geometry" // 几何图形（求周长/面积/体积/角）
+	QTypeUnit     = "unit"     // 单位换算
+	QTypePattern  = "pattern"  // 找规律
+	// 语文
+	QTypeDictation = "dictation" // 看拼音写词语/听写
+	QTypeCorrect   = "correct"   // 病句修改/改错
+	QTypeTransform = "transform" // 句式转换/仿写/扩缩句
+	QTypeReading   = "reading"   // 阅读理解
+	QTypeRecite    = "recite"    // 古诗默写/背诵
+	QTypeEssay     = "essay"     // 作文/看图写话
+	// 英语
+	QTypeListen    = "listen"    // 听力
+	QTypeArrange   = "arrange"   // 连词成句/排序
+	QTypeRead      = "read"      // 阅读理解
+	QTypeTranslate = "translate" // 翻译/中英互译
+	QTypeWrite     = "write"     // 写作/仿写
 )
 
 // PracticeSession 模拟测试会话（聊天式，带状态机）。
@@ -42,7 +62,7 @@ type Question struct {
 	ID             uint            `gorm:"primaryKey" json:"id"`
 	SessionID      uint            `gorm:"index" json:"session_id"`
 	KbID           uint            `gorm:"index" json:"kb_id"`
-	QType          string          `gorm:"column:qtype;size:16" json:"qtype"`                                // select/fill/apply
+	QType          string          `gorm:"column:qtype;size:16" json:"qtype"`                                // 题型枚举见本文件 const 块（跨学科）
 	KnowledgePoint string          `gorm:"column:knowledge_point;size:128" json:"knowledge_point,omitempty"` // 出题知识点（推题用）
 	Stem           string          `gorm:"type:text" json:"stem"`
 	Options        json.RawMessage `gorm:"type:jsonb" json:"options,omitempty"`
@@ -75,10 +95,12 @@ type ChatTurn struct {
 	Role      string `gorm:"size:16" json:"role"`  // user / assistant
 	Content   string `gorm:"type:text" json:"content"`
 	// Agent 决策字段
-	Intent      string          `gorm:"size:32" json:"intent,omitempty"`          // generate / answer / followup / help / summarize / chitchat
-	ToolCalls   json.RawMessage `gorm:"type:jsonb" json:"tool_calls,omitempty"`   // 调用的工具及参数
-	ToolResults json.RawMessage `gorm:"type:jsonb" json:"tool_results,omitempty"` // 工具执行结果摘要
-	Frames      json.RawMessage `gorm:"type:jsonb" json:"frames,omitempty"`       // SSE 帧列表（题目、判分、追问等）
+	Intent      string          `gorm:"size:32" json:"intent,omitempty"`                              // generate / answer / followup / help / summarize / chitchat
+	ToolCalls   json.RawMessage `gorm:"type:jsonb" json:"tool_calls,omitempty"`                       // 调用的工具及参数
+	ToolResults json.RawMessage `gorm:"type:jsonb" json:"tool_results,omitempty"`                     // 工具执行结果摘要
+	Frames      json.RawMessage `gorm:"type:jsonb" json:"frames,omitempty"`                           // SSE 帧列表（题目、判分、追问等）
+	TokensUsed  int             `gorm:"column:tokens_used;default:0" json:"tokens_used"`              // 该轮模型调用消耗的 token（assistant 行累计）
+	TraceID     string          `gorm:"column:trace_id;size:64;default:''" json:"trace_id,omitempty"` // 一轮对话的链路追踪 ID（可对应 CozeLoop 仪表盘）
 	CreatedAt   time.Time       `json:"created_at"`
 }
 

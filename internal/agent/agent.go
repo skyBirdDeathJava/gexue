@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/cloudwego/eino/adk"
@@ -11,6 +12,8 @@ import (
 	"go.uber.org/zap"
 
 	"gexue/internal/embedding"
+	imodel "gexue/internal/model"
+	"gexue/internal/observability"
 	"gexue/internal/repo"
 	"gexue/internal/retrieval"
 )
@@ -20,7 +23,8 @@ type ChatInput struct {
 	UserID    uint   `json:"user_id"`
 	SessionID uint   `json:"session_id"`
 	Message   string `json:"message"`
-	TurnID    uint   `json:"turn_id,omitempty"` // 一轮对话 id（用户提问+AI回答共享）；0=由 persist 生成
+	TurnID    uint   `json:"turn_id,omitempty"`  // 一轮对话 id（用户提问+AI回答共享）；0=由 persist 生成
+	TraceID   string `json:"trace_id,omitempty"` // 一轮对话的链路追踪 ID（由入口生成，对应 CozeLoop 仪表盘）
 }
 
 // Frame SSE 流式帧。
@@ -84,9 +88,9 @@ type LLMConfig struct {
 // 提示词（题型/知识点/判分逻辑）按年级差异化，存于 agent_config 表，经 agentRegistry 懒加载 + 缓存。
 // 领域依赖（repo/kbRepo/emb/retriever/log）收拢进 toolkit，经每请求的 Ctx.tk 供工具读取。
 type Agent struct {
-	llm      model.ChatModel   // 全局默认模型（agent 行未指定 model 时用）；nil 时 no_llm 兜底
-	registry *agentRegistry    // 按 (学科,年级) 懒加载的 ADK agent 树（路由 + 专家）
-	tk       *toolkit          // 领域依赖，用于 seed 每请求 Ctx
+	llm      model.ChatModel // 全局默认模型（agent 行未指定 model 时用）；nil 时 no_llm 兜底
+	registry *agentRegistry  // 按 (学科,年级) 懒加载的 ADK agent 树（路由 + 专家）
+	tk       *toolkit        // 领域依赖，用于 seed 每请求 Ctx
 }
 
 // toolkit 领域依赖：工具的原子能力 + 会话流（checkKb/buildCtx/persist）所需的数据访问。
@@ -133,58 +137,112 @@ func NewAgent(qr *repo.QuizRepo, kr *repo.KnowledgeRepo, emb embedding.Embedder,
 	return a, nil
 }
 
+// InvalidateAgentScope 使某学科+年级的 agent 树缓存失效（Agent 平台改配置后调用，即时生效）。
+func (a *Agent) InvalidateAgentScope(subjectID, gradeID uint) {
+	if a.registry != nil {
+		a.registry.Invalidate(subjectID, gradeID)
+	}
+}
+
+// InvalidateAllAgents 清空全部 agent 树缓存。
+func (a *Agent) InvalidateAllAgents() {
+	if a.registry != nil {
+		a.registry.InvalidateAll()
+	}
+}
+
+// AgentTools 可用工具清单（Agent 平台勾选技能用），来自工具注册表 ToolInfo。
+func (a *Agent) AgentTools() []imodel.AgentTool {
+	infos, _ := a.toolInfosAndHandlers()
+	out := make([]imodel.AgentTool, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, imodel.AgentTool{Name: info.Name, Description: info.Desc})
+	}
+	return out
+}
+
 // ChatStream 流式处理一次用户消息，返回帧通道（实时推送结构性帧 + 自由文本 delta）。
 // 前置检查失败时错误返回；会话/知识库短路帧会先推入通道再关闭。
 func (a *Agent) ChatStream(ctx context.Context, in ChatInput) (<-chan *Frame, error) {
 	out := make(chan *Frame, 64)
 	// c.sink == out
-	c := &Ctx{In: in, tk: a.tk, sink: out, runCtx: ctx}
+	c := &Ctx{In: in, tk: a.tk, sink: out, runCtx: ctx, TraceID: in.TraceID}
+	// 请求级 logger：整条请求的日志都带 trace_id，便于在 Loki/Grafana 按 trace_id 检索
+	c.reqLog = a.tk.log.With(zap.String("trace_id", in.TraceID))
+
+	// 可观测根 span：一次消息一条 Trace（CozeLoop 启用且采样命中时生效）。
+	// spanCtx 携带父 span 与采样标记，须向下传给组件执行，组件回调才能挂成父子链路。
+	spanCtx, rootSpan := observability.StartRootSpan(ctx, "ChatStream", observability.RootAttrs{
+		UserID:      strconv.FormatUint(uint64(in.UserID), 10),
+		ThreadID:    strconv.FormatUint(uint64(in.SessionID), 10),
+		MessageID:   strconv.FormatUint(uint64(in.TurnID), 10),
+		ServiceName: "gexue",
+	})
+
+	// 前置同步路径返回时结束根 span；异步 goroutine 路径由 goroutine 自行结束（started=true 跳过）。
+	started := false
+	defer func() {
+		if !started {
+			observability.FinishRootSpan(spanCtx, rootSpan)
+		}
+	}()
 
 	// ① 前置硬检查
-	if err := a.checkKb(ctx, c); err != nil {
+	if err := a.checkKb(spanCtx, c); err != nil {
 		close(out)
 		return nil, err
 	}
 	if c.Done {
-		a.persist(ctx, c)
+		a.persist(spanCtx, c)
 		close(out)
 		return out, nil
 	}
 
 	// ② 上下文
-	if err := a.buildCtx(ctx, c); err != nil {
+	if err := a.buildCtx(spanCtx, c); err != nil {
 		close(out)
 		return nil, err
+	}
+	if c.KB != nil {
+		observability.EnrichRootSpan(spanCtx, rootSpan, map[string]string{
+			"subject_id":   strconv.FormatUint(uint64(c.KB.SubjectID), 10),
+			"grade_id":     strconv.FormatUint(uint64(c.KB.GradeID), 10),
+			"subject_name": c.KB.SubjectName,
+			"grade_name":   c.KB.GradeName,
+			"trace_id":     c.TraceID, // 与 chat_turns.trace_id 对应，仪表盘可按此搜索整条链路
+		})
 	}
 
 	// ③ 无 LLM 兜底
 	if a.llm == nil {
 		c.emit(a.noLLMFrame(in))
-		a.persist(ctx, c)
+		a.persist(spanCtx, c)
 		close(out)
 		return out, nil
 	}
 
 	// ④ 动态加载该 (学科,年级) 的路由 agent（懒构建 + 缓存）；未配置时给友好提示
-	router, err := a.registry.resolve(ctx, c.KB.SubjectID, c.KB.GradeID)
+	router, err := a.registry.resolve(spanCtx, c.KB.SubjectID, c.KB.GradeID)
 	if err != nil {
 		c.emit(&Frame{Intent: "chitchat", Kind: FrameChitChat, Text: "辅导配置加载失败，请稍后再试。"})
-		a.persist(ctx, c)
+		a.persist(spanCtx, c)
 		close(out)
 		return out, nil
 	}
 	if router == nil {
 		c.emit(&Frame{Intent: "chitchat", Kind: FrameChitChat, Text: "这个年级的语文辅导还没准备好，换个年级试试吧～"})
-		a.persist(ctx, c)
+		a.persist(spanCtx, c)
 		close(out)
 		return out, nil
 	}
 
 	msgs := a.runtimeMessages(c)
-	runCtx := withCtx(ctx, c)
+	runCtx := withCtx(spanCtx, c)
 
+	started = true
 	go func() {
 		defer close(out)
+		defer observability.FinishRootSpan(runCtx, rootSpan) // 流式结束后收尾（成功/失败一致）
 		finalText := a.streamRouter(runCtx, c, router, msgs, out)
 		a.finishTurn(c, finalText)
 		a.persist(runCtx, c)
@@ -211,7 +269,7 @@ func (a *Agent) finishTurn(c *Ctx, finalText string) {
 	// c.frames 存储的是完整的结构化帧，调用工具 handler 时会显式 c.emit存储到c.frames
 	// 没有调用任何工具 且 用户意图是出题时，说明模型没有调用出题工具，兜底引导用户补充知识点
 	if len(c.Frames) == 0 && shouldForceGenerate(c.In.Message, finalText) {
-		c.tk.log.Warn("model didn't delegate generate", zap.String("user_msg", c.In.Message), zap.String("model_text", finalText))
+		c.log().Warn("model didn't delegate generate", zap.String("user_msg", c.In.Message), zap.String("model_text", finalText))
 		c.emit(&Frame{Intent: "generate", Kind: FrameChitChat, Text: "好的！你想练哪个知识点？告诉我，我马上给你出题～"})
 		return
 	}
@@ -230,7 +288,8 @@ func (a *Agent) finishTurn(c *Ctx, finalText string) {
 // Ctx 一次消息流转上下文（各工具共享的中间状态）。
 type Ctx struct {
 	In              ChatInput
-	tk              *toolkit // 领域依赖（repo/kbRepo/emb/retriever/log），工具经此读取
+	tk              *toolkit    // 领域依赖（repo/kbRepo/emb/retriever/log），工具经此读取
+	reqLog          *zap.Logger // 请求级 logger（注入 trace_id），日志可视化按 trace_id 检索用
 	Session         *practiceSessionView
 	KB              *kbView
 	History         []*schema.Message // 最近 N 轮历史对话（不含本轮 user 消息），Agent/内部调用共用上下文
@@ -243,6 +302,19 @@ type Ctx struct {
 	ToolCalls       []string        // 本轮调用的工具列表（用于日志记录）
 	ToolResults     []string        // 各工具的执行摘要
 	AgentIntent     string          // Agent 本轮主要意图（generate/answer/followup 等）
+	TraceID         string          // 一轮对话的链路追踪 ID（落库 + CozeLoop tag）
+	UsageTokens     int             // 本轮所有模型调用消耗的 total_tokens 累计
+}
+
+// log 返回请求级 logger（带 trace_id）；reqLog 未种子（测试等直接构造 Ctx 的场景）时回退共享 logger，保证不 panic。
+func (c *Ctx) log() *zap.Logger {
+	if c.reqLog != nil {
+		return c.reqLog
+	}
+	if c.tk != nil {
+		return c.tk.log
+	}
+	return nil
 }
 
 // emit 追加帧到 c.Frames，并在流式模式下实时推送到通道。
