@@ -69,5 +69,14 @@ volcengine:
 qa:
   enabled: true
 
+# CozeLoop 可观测平台（扣子罗盘）上报；默认关闭。workspace_id + api_token 必填。
+# host 为空走 SDK 默认端点（loop.coze.cn）；自部署时填 http://<host>:<port>
+cozeloop:
+  enabled: false
+  host: ""
+  workspace_id: ${COZELOOP_WORKSPACE_ID}
+  api_token: ${COZELOOP_API_TOKEN}
+  sample_rate: 1.0
+
 log:
   level: debug
