@@ -1,0 +1,47 @@
+// Grafana Alloy 配置：采集 gexue 运行日志 → JSON 解析 trace_id → 推 Loki。
+// 对应 gexue 的 initLogger：文件输出为一行一个 JSON 对象（zap production encoder）。
+logging {
+  level  = "warn"
+  format = "logfmt"
+}
+
+// 发现日志文件（按天滚动 gexue_YYYY-MM-DD.log）
+local.file_match "gexue_logs" {
+  path_targets = [
+    {__path__ = "/Users/tal/ww/gexue/logs/gexue_*.log"},
+  ]
+}
+
+// 采集文件（从尾部开始，避免重复消费历史）
+loki.source.file "gexue_logs" {
+  targets    = local.file_match.gexue_logs.targets
+  forward_to = [loki.process.gexue_logs.receiver]
+  tail_from_end = true
+}
+
+// JSON 解析：提取 trace_id / level 打 label，加静态 job 标签
+loki.process "gexue_logs" {
+  stage.json {
+    expressions = {
+      trace_id = "trace_id",
+      level    = "level",
+    }
+  }
+
+  stage.labels {
+    values = {
+      job      = "gexue",
+      trace_id = "trace_id",
+      level    = "level",
+    }
+  }
+
+  forward_to = [loki.write.gexue_logs.receiver]
+}
+
+// 推送到本地 Loki
+loki.write "gexue_logs" {
+  endpoint {
+    url = "http://localhost:3100/loki/api/v1/push"
+  }
+}
